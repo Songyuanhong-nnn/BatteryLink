@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 通知栏小图标：单色链路 + 闪电 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#FFFFFFFF">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M7,2h6a2,2 0,0 1,2 2v6.2l-2.6,3.9L12,10.4L8.4,15L11,6H8V4h5v2H8.9L7,2z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10.5,12.6L13.6,8.2L11.2,17.6L16.5,17.6L13.4,22L15.6,18.6L15.6,12.6zM13,9.2L10.6,13.4L13,13.4L11.4,18.2L15,12.6L12.6,12.6z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M3,6h3v2h-3zM3,10h2v2h-2zM18,14h3v2h-3zM19,18h2v2h-2z" />
+</vector>

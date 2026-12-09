@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- BatteryLink 图标前景：双设备 + 闪电 + 连接弧 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 连接弧 -->
+    <path
+        android:pathData="M34,46 C34,34 44,28 54,28 C64,28 74,34 74,46"
+        android:strokeColor="#B3FFFFFF"
+        android:strokeWidth="4"
+        android:strokeLineCap="round" />
+
+    <!-- 左侧手机 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M26,34h20a7,7 0,0 1,7 7v34a7,7 0,0 1,-7 7h-20a7,7 0,0 1,-7 -7v-34a7,7 0,0 1,7 -7z" />
+    <path
+        android:fillColor="#FF0E7C74"
+        android:pathData="M23,40h26v6h-26z" />
+
+    <!-- 右侧平板 -->
+    <path
+        android:fillColor="#CCFFFFFF"
+        android:pathData="M58,44h24a6,6 0,0 1,6 6v22a6,6 0,0 1,-6 6h-24a6,6 0,0 1,-6 -6v-22a6,6 0,0 1,6 -6z" />
+
+    <!-- 闪电 -->
+    <path
+        android:fillColor="#FFFFD24D"
+        android:pathData="M52,50 L63,50 L56,62 L64,62 L47,80 L52,64 L44,64 Z" />
+
+    <!-- 底部链路点 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M30,84m-3,0a3,3 0,1 0,6 0a3,3 0,1 0,-6 0" />
+    <path
+        android:fillColor="#B3FFFFFF"
+        android:pathData="M46,84m-3,0a3,3 0,1 0,6 0a3,3 0,1 0,-6 0" />
+    <path
+        android:fillColor="#66FFFFFF"
+        android:pathData="M62,84m-3,0a3,3 0,1 0,6 0a3,3 0,1 0,-6 0" />
+</vector>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BatteryLink</string>
+    <string name="channel_monitor">设备监控</string>
+    <string name="channel_monitor_desc">维持 BLE 广播、局域网心跳与规则引擎的前台服务</string>
+    <string name="channel_alert">电量与规则提醒</string>
+    <string name="channel_alert_desc">设备电量阈值告警、规则触发、远程提醒</string>
+    <string name="notif_title">BatteryLink 运行中</string>
+    <string name="notif_text">本机电量 %1$s %2$s · %3$d 台设备在线</string>
+    <string name="action_refresh">刷新</string>
+</resources>

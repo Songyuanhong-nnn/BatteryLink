@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 应用内 Logo（无背景，用于启动动画与空状态） -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="120dp"
+    android:height="120dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path
+        android:pathData="M54,4a50,50 0,1 0,0.1 0zM54,14a40,40 0,1 1,-0.1 0z"
+        android:fillColor="#1A0E7C74" />
+
+    <path
+        android:pathData="M34,46 C34,34 44,28 54,28 C64,28 74,34 74,46"
+        android:strokeColor="#800B3B3A"
+        android:strokeWidth="4"
+        android:strokeLineCap="round" />
+
+    <path
+        android:fillColor="#FF0E7C74"
+        android:pathData="M26,34h20a7,7 0,0 1,7 7v34a7,7 0,0 1,-7 7h-20a7,7 0,0 1,-7 -7v-34a7,7 0,0 1,7 -7z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M23,40h26v6h-26z" />
+
+    <path
+        android:fillColor="#FF2BC0AE"
+        android:pathData="M58,44h24a6,6 0,0 1,6 6v22a6,6 0,0 1,-6 6h-24a6,6 0,0 1,-6 -6v-22a6,6 0,0 1,6 -6z" />
+
+    <path
+        android:fillColor="#FFFFC53D"
+        android:pathData="M52,50 L63,50 L56,62 L64,62 L47,80 L52,64 L44,64 Z" />
+
+    <path
+        android:fillColor="#FF0B3B3A"
+        android:pathData="M30,84m-3,0a3,3 0,1 0,6 0a3,3 0,1 0,-6 0" />
+    <path
+        android:fillColor="#990B3B3A"
+        android:pathData="M46,84m-3,0a3,3 0,1 0,6 0a3,3 0,1 0,-6 0" />
+    <path
+        android:fillColor="#4D0B3B3A"
+        android:pathData="M62,84m-3,0a3,3 0,1 0,6 0a3,3 0,1 0,-6 0" />
+</vector>

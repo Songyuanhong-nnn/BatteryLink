@@ -1,0 +1,25 @@
+# Gradle / Android
+.gradle/
+build/
+app/build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE
+.idea/
+*.iml
+*.hprof
+
+# 签名文件不入库（请自行保管 keystore/batterylink.jks）
+keystore/
+*.jks
+*.keystore
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# Release 产物（只上传到 GitHub Releases）
+BatteryLink-*.apk
