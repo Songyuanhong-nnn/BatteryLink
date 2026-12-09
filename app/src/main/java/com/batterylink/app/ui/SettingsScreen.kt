@@ -99,6 +99,7 @@ fun SettingsScreen(
     var updateInfo by remember { mutableStateOf<com.batterylink.app.core.UpdateChecker.UpdateInfo?>(null) }
     var downloading by remember { mutableStateOf(false) }
     var downloadPercent by remember { mutableStateOf(0) }
+    var downloadedFile by remember { mutableStateOf<java.io.File?>(null) }
     var renamingSelf by remember { mutableStateOf(false) }
 
     fun startDownload(info: com.batterylink.app.core.UpdateChecker.UpdateInfo) {
@@ -110,6 +111,7 @@ fun SettingsScreen(
         }
         downloading = true
         downloadPercent = 0
+        downloadedFile = null
         updateTitle = "正在下载 ${info.tagName}"
         updateBody = "安装包：${info.assetName ?: "app-release.apk"}"
         scope.launch {
@@ -119,8 +121,9 @@ fun SettingsScreen(
             ) { percent, _, _ -> if (percent >= 0) downloadPercent = percent }
             downloading = false
             result.onSuccess { file ->
+                downloadedFile = file
                 updateTitle = "下载完成"
-                updateBody = "已保存到应用目录，正在调起安装器…\n如未弹出，请在系统的「未知来源」设置中允许 BatteryLink 安装。"
+                updateBody = "已保存到应用目录，正在调起安装器…\n如未弹出，请点「立即安装」，或允许 BatteryLink 安装未知应用。"
                 repo.apkUpdater.install(file).onFailure {
                     repo.alerts.toast("无法调起安装器：${it.message}")
                 }
@@ -513,10 +516,15 @@ fun SettingsScreen(
             },
             confirmButton = {
                 val info = updateInfo
-                if (info != null && info.hasUpdate && info.assetUrl != null && !downloading) {
+                val done = downloadedFile
+                if (done != null && !downloading) {
                     TextButton(onClick = {
-                        startDownload(info)
-                    }) { Text("下载并安装") }
+                        repo.apkUpdater.install(done).onFailure {
+                            repo.alerts.toast("无法调起安装器：${it.message}")
+                        }
+                    }) { Text("立即安装") }
+                } else if (info != null && info.hasUpdate && info.assetUrl != null && !downloading) {
+                    TextButton(onClick = { startDownload(info) }) { Text("下载并安装") }
                 } else {
                     updateUrl?.let { url ->
                         TextButton(onClick = {
