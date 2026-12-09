@@ -51,7 +51,7 @@ BatteryLink turns "checking battery levels" into a live topology map:
 
 ## Quick start
 
-1. Download `BatteryLink-v2.2.0.apk` from [Releases](https://github.com/Songyuanhong-nnn/BatteryLink/releases/latest), or update in-app via **Settings → Update**.
+1. Download `BatteryLink-v2.3.0.apk` from [Releases](https://github.com/Songyuanhong-nnn/BatteryLink/releases/latest), or update in-app via **Settings → Update**.
 2. Install on two or more Android devices and grant Bluetooth / notification permissions.
 3. When a peer appears, open its detail sheet → **Request pairing**. **The peer receives a dialog and must tap Accept.**
 4. For automation, create a rule in the **Rules** tab.

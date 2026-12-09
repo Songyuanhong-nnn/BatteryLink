@@ -32,6 +32,14 @@ object BleProtocol {
     val SERVICE_BATTERY: UUID = uuid16(0x180F)
     val CHAR_BATTERY_LEVEL: UUID = uuid16(0x2A19)
 
+    /** 标准设备信息服务：手环/耳机等通用外设常暴露，用于补全型号与固件 */
+    val SERVICE_DEVICE_INFO: UUID = uuid16(0x180A)
+    val CHAR_MODEL_NUMBER: UUID = uuid16(0x2A24)
+    val CHAR_SERIAL_NUMBER: UUID = uuid16(0x2A25)
+    val CHAR_FIRMWARE: UUID = uuid16(0x2A26)
+    val CHAR_HARDWARE: UUID = uuid16(0x2A27)
+    val CHAR_MANUFACTURER: UUID = uuid16(0x2A29)
+
     const val ADV_COMPANY_ID = 0xFFFF
     const val ADV_MAGIC: Byte = 0x42
     const val ADV_VERSION: Byte = 2

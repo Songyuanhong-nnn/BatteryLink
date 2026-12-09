@@ -89,15 +89,12 @@ class BlePeripheral(
             offset: Int,
             value: ByteArray?
         ) {
-            if (characteristic.uuid == BleProtocol.CHAR_CONTROL && value != null) {
-                val json = runCatching {
-                    gson.fromJson(String(value, Charsets.UTF_8), JsonObject::class.java)
-                }.getOrNull()
+            if (characteristic.uuid == BleProtocol.CHAR_CONTROL && value != null && value.isNotEmpty()) {
+                // 分片重组：首字节 0x01=续片，0x00=末片；直接以 '{' 开头视为单帧 JSON（兼容旧客户端）
+                val json = reassembleControl(device.address, value)
                 if (json != null) {
                     val from = device.address
-                    onCommand?.invoke(from, json) { reply ->
-                        notifyEvent(device, reply)
-                    }
+                    onCommand?.invoke(from, json) { reply -> notifyEvent(device, reply) }
                 }
             }
             if (responseNeeded) {
@@ -223,6 +220,26 @@ class BlePeripheral(
                 gattServer?.notifyCharacteristicChanged(device, ch, false)
             }
         }
+    }
+
+    private val controlBuffers = HashMap<String, java.io.ByteArrayOutputStream>()
+
+    /** 返回完整 JSON 时触发；分片未收齐返回 null */
+    private fun reassembleControl(address: String, value: ByteArray): JsonObject? {
+        val first = value[0].toInt() and 0xFF
+        val rawJson = first == '{'.code // 0x7B
+        if (rawJson) {
+            return runCatching {
+                gson.fromJson(String(value, Charsets.UTF_8), JsonObject::class.java)
+            }.getOrNull()
+        }
+        val buffer = controlBuffers.getOrPut(address) { java.io.ByteArrayOutputStream() }
+        buffer.write(value, 1, value.size - 1)
+        if (first == 0x01) return null          // 还有后续
+        val text = buffer.toString("UTF-8")
+        buffer.reset()
+        controlBuffers.remove(address)
+        return runCatching { gson.fromJson(text, JsonObject::class.java) }.getOrNull()
     }
 
     private fun notifyEvent(device: BluetoothDevice, json: String) {

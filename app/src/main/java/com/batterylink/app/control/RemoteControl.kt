@@ -45,7 +45,7 @@ class RemoteControl(
     var onStopRequested: (() -> Unit)? = null
 
     /** 配对握手成功（对方已信任本机） */
-    var onPeerTrusted: ((id: String, name: String) -> Unit)? = null
+    var onPeerTrusted: ((id: String, hash: Int, name: String) -> Unit)? = null
 
     /** 收到配对请求，交由 UI 让用户确认（不自动信任） */
     var onPairRequest: ((id: String, name: String, hash: Int, reply: (String) -> Unit) -> Unit)? = null
@@ -58,10 +58,11 @@ class RemoteControl(
     /** 被请求方确认同意后调用：建立信任并回 pair_ack */
     fun approvePair(id: String, name: String, hash: Int, reply: (String) -> Unit) {
         store.trust(id, hash, name)
-        onPeerTrusted?.invoke(id, name)
+        onPeerTrusted?.invoke(id, hash, name)
         reply(
             JsonObject().apply {
                 addProperty("cmd", "pair_ack")
+                addProperty("from", identity.nodeId)
                 addProperty("id", identity.nodeId)
                 addProperty("h", identity.hash)
                 addProperty("name", identity.alias ?: DeviceMonitor.displayName(context))
@@ -77,20 +78,26 @@ class RemoteControl(
     fun handle(fromId: String, json: JsonObject, reply: (String) -> Unit) {
         val cmd = json.get("cmd")?.asString ?: json.get("t")?.asString ?: return
         val peerHash = json.get("h")?.asInt ?: 0
-        val trusted = store.isTrusted(fromId, peerHash) || prefs.getBoolean("open_control", false)
+        // BLE 链路上 fromId 是 MAC，LAN 链路上是 nodeId。
+        // 统一以指令内携带的身份为准确认信任，避免"LAN 配对、BLE 下发"时判定失败。
+        val who = json.get("from")?.asString ?: fromId
+        val trusted = store.isTrusted(who, peerHash) ||
+            store.isTrusted(fromId, peerHash) ||
+            prefs.getBoolean("open_control", false)
 
         when (cmd) {
             "pair_request" -> {
-                val name = json.get("name")?.asString ?: fromId
-                if (store.isTrusted(fromId, peerHash)) {
-                    approvePair(fromId, name, peerHash, reply)
+                val name = json.get("name")?.asString ?: who
+                if (store.isTrusted(who, peerHash) || store.isTrusted(fromId, peerHash)) {
+                    approvePair(who, name, peerHash, reply)
                 } else {
-                    onPairRequest?.invoke(fromId, name, peerHash, reply)
+                    onPairRequest?.invoke(who, name, peerHash, reply)
                 }
             }
             "pair_ack" -> {
-                store.trust(fromId, peerHash, json.get("name")?.asString ?: fromId)
-                onPeerTrusted?.invoke(fromId, json.get("name")?.asString ?: fromId)
+                val name = json.get("name")?.asString ?: who
+                store.trust(who, peerHash, name)
+                onPeerTrusted?.invoke(who, peerHash, name)
             }
             "query", "refresh" -> reply(stateJson().apply { addProperty("cmd", "state") }.toString())
             "stop_app" -> if (trusted) {

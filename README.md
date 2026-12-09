@@ -51,7 +51,7 @@ BatteryLink 把「看电量」做成一张实时拓扑图：
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/Songyuanhong-nnn/BatteryLink/releases/latest) 下载 `BatteryLink-v2.2.0.apk`，或在应用内「设置 → 在线更新」直接下载安装。
+1. 从 [Releases](https://github.com/Songyuanhong-nnn/BatteryLink/releases/latest) 下载 `BatteryLink-v2.3.0.apk`，或在应用内「设置 → 在线更新」直接下载安装。
 2. 两台及以上 Android 设备安装后打开，授予蓝牙与通知权限。
 3. 对端出现在列表后，点开详情 →「请求配对」，**对端会弹窗，需其本人点「同意」**。
 4. 需要自动化时，到「程序块」新建规则。
