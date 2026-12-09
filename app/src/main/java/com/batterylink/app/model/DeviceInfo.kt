@@ -43,6 +43,7 @@ enum class ConnectionState(val label: String) {
 enum class BatterySource(val label: String) {
     LOCAL("本机系统"),
     ADVERTISEMENT("BLE 广播帧"),
+    GATT_READ("已连接读取"),
     GATT_BATTERY_SERVICE("标准电池服务 0x180F"),
     RELAY_REPORT("中继设备上报"),
     UNKNOWN("未获取");

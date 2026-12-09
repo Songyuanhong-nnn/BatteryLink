@@ -50,7 +50,7 @@ BatteryLink는 "배터리 확인"을 실시간 토폴로지 지도로 바꿉니�
 
 ## 빠른 시작
 
-1. [Releases](https://github.com/Songyuanhong-nnn/BatteryLink/releases/latest)에서 `BatteryLink-v2.3.0.apk`를 받거나, 앱 내 **설정 → 업데이트**에서 바로 설치하세요.
+1. [Releases](https://github.com/Songyuanhong-nnn/BatteryLink/releases/latest)에서 `BatteryLink-v2.2.0.apk`를 받거나, 앱 내 **설정 → 업데이트**에서 바로 설치하세요.
 2. Android 기기 2대 이상에 설치하고 블루투스·알림 권한을 허용합니다.
 3. 상대 기기가 목록에 나타나면 상세 화면 → **페어링 요청**. **상대 기기에 대화상자가 뜨고, 본인이 "동의"를 눌러야 합니다.**
 4. 자동화가 필요하면 **규칙** 탭에서 만드세요.

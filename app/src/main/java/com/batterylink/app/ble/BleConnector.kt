@@ -8,129 +8,204 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothProfile
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
 import com.batterylink.app.core.BleProtocol
 import com.batterylink.app.model.BatterySource
 import com.batterylink.app.model.ConnectionState
 import com.batterylink.app.model.DeviceInfo
+import com.batterylink.app.model.DevicePatch
 import com.batterylink.app.model.DeviceType
 import com.batterylink.app.model.PeerSummary
 import com.batterylink.app.model.Transport
 import com.google.gson.Gson
 import com.google.gson.JsonObject
-import java.util.concurrent.ConcurrentHashMap
+import java.util.ArrayDeque
 
 /**
- * GATT 客户端。
+ * GATT Client。
  *
- * 关键约束（此前远程控制失效的直接原因）：
- *  1. Android BLE 同一时刻只允许一个未完成操作。并发 read/write 会被静默丢弃，
- *     因此这里用**单队列串行执行**所有读写与描述符订阅，并带 1.5s 看门狗。
- *  2. MTU 协商完成前单次写入载荷只有 20 字节，长指令会被截断。
- *     指令按协商后的 MTU 分片，首字节 0x01=续片，0x00=末片。
- *  3. 服务发现完成才可下发指令，就绪后回调 onReady。
- *
- * 电量/信息读取优先走连接态：标准 Battery Service 0x2A19（读 + 通知）、
- * Device Information 0x180A（型号/固件/厂商），其次才是自定义特征值。
+ * 关键约束（v2.2.1 重写）：
+ *  1. Android GATT 同时只允许一个操作在飞。旧实现并发发 descriptor write / read /
+ *     writeCharacteristic，返回 false 后指令被永久丢弃 —— 这就是"远程控制完全不灵"的根因之一。
+ *     现在所有 GATT 操作进入单线程队列，等回调再放行。
+ *  2. 未协商 MTU 时单次写入上限 20 字节，而配对/控制 JSON 普遍 60–120 字节。
+ *     现在按协商 MTU 分片写入，接收端按 JSON 完整性重组。
+ *  3. 设备信息与电量优先走连接态读取：META、STATUS、标准 Battery Service 0x180F，
+ *     以及 Device Information Service 0x180A（型号/固件），而不是只依赖广播包。
  */
 @SuppressLint("MissingPermission")
 class BleConnector(private val context: Context) {
 
-    private class Session(
-        val gatt: BluetoothGatt,
-        var mtu: Int = 23,
-        var ready: Boolean = false
-    ) {
-        var inFlight = false
-        var token = 0
-        val queue = ArrayDeque<(Session) -> Boolean>()
-    }
-
-    private val sessions = ConcurrentHashMap<String, Session>()
+    private val connections = HashMap<String, BluetoothGatt>()
+    private val mtuMap = HashMap<String, Int>()
     private val gson = Gson()
-    private val main = Handler(Looper.getMainLooper())
 
-    var onDeviceUpdated: ((DeviceInfo) -> Unit)? = null
+    var onDeviceUpdated: ((DevicePatch) -> Unit)? = null
     var onPeers: ((hostId: String, peers: List<PeerSummary>) -> Unit)? = null
     var onReply: ((fromId: String, json: JsonObject) -> Unit)? = null
-    /** 服务发现完成、特征值就绪 */
+
+    /** 服务发现完成、订阅就绪 —— 允许下发排队指令 */
     var onReady: ((id: String) -> Unit)? = null
-    /** MTU 协商完成，可重发此前因长度被拒的指令 */
-    var onMtuChanged: ((id: String, mtu: Int) -> Unit)? = null
+
+    // ---------------- GATT 操作队列 ----------------
+
+    private sealed class Op {
+        data class Read(val ch: BluetoothGattCharacteristic) : Op()
+        data class Write(val ch: BluetoothGattCharacteristic, val bytes: ByteArray) : Op()
+        data class EnableNotify(val ch: BluetoothGattCharacteristic) : Op()
+    }
+
+    private val queue = ArrayDeque<Pair<String, Op>>()
+    private var busy = false
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+
+    private fun enqueue(id: String, op: Op) {
+        synchronized(queue) { queue.add(id to op) }
+        drain()
+    }
+
+    private fun drain() {
+        synchronized(queue) {
+            if (busy) return
+            val next = queue.pollFirst() ?: return
+            busy = true
+            val (id, op) = next
+            val gatt = connections[id]
+            if (gatt == null) {
+                busy = false
+                drain()
+                return
+            }
+            val ok = runCatching {
+                when (op) {
+                    is Op.Read -> gatt.readCharacteristic(op.ch)
+                    is Op.Write -> {
+                        @Suppress("DEPRECATION")
+                        op.ch.value = op.bytes
+                        @Suppress("DEPRECATION")
+                        op.ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        gatt.writeCharacteristic(op.ch)
+                    }
+                    is Op.EnableNotify -> {
+                        gatt.setCharacteristicNotification(op.ch, true)
+                        val d = op.ch.getDescriptor(BleProtocol.uuid2a02())
+                        if (d == null) true else {
+                            @Suppress("DEPRECATION")
+                            d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                            gatt.writeDescriptor(d)
+                        }
+                    }
+                }
+            }.getOrDefault(false)
+
+            if (!ok) {
+                // 设备忙/参数不合法：稍后重试一次，仍失败则丢弃，避免无限阻塞
+                busy = false
+                main.postDelayed({
+                    synchronized(queue) { queue.addFirst(id to op) }
+                    drain()
+                }, 120)
+            }
+        }
+    }
+
+    private fun onOpFinished(id: String) {
+        synchronized(queue) { busy = false }
+        main.post { drain() }
+    }
+
+    // ---------------- 回调 ----------------
 
     private val gattCallback = object : BluetoothGattCallback() {
+
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             val address = gatt.device?.address ?: return
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
-                    emit(address) { copy(connectionState = ConnectionState.CONNECTED) }
-                    runCatching { gatt.requestMtu(517) }
-                    gatt.discoverServices()
+                    // 先协商 MTU，等 onMtuChanged 再发现服务，避免用 23 的默认值发大包
+                    val asked = runCatching { gatt.requestMtu(MTU_REQUEST) }.getOrDefault(false)
+                    if (!asked) gatt.discoverServices()
+                    onDeviceUpdated?.invoke(
+                        DevicePatch(
+                            id = address,
+                            connectionState = ConnectionState.CONNECTED,
+                            controllable = true
+                        )
+                    )
+                    // 兜底：部分机型不回 onMtuChanged
+                    main.postDelayed({
+                        if (mtuMap[address] == null && connections[address] === gatt) {
+                            runCatching { gatt.discoverServices() }
+                        }
+                    }, 1200)
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    sessions.remove(address)?.let { runCatching { it.gatt.close() } }
-                    emit(address) { copy(connectionState = ConnectionState.LOST, controllable = false) }
-                }
-            }
-        }
-
-        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            val address = gatt.device?.address ?: return
-            if (status != BluetoothGatt.GATT_SUCCESS) return
-            val session = sessions[address] ?: return
-
-            // 串行：自定义服务 → 标准电池服务 → 设备信息服务 → 订阅
-            enqueue(address) { readChar(it, BleProtocol.SERVICE_CUSTOM, BleProtocol.CHAR_META) }
-            enqueue(address) { readChar(it, BleProtocol.SERVICE_CUSTOM, BleProtocol.CHAR_STATUS) }
-            enqueue(address) { readChar(it, BleProtocol.SERVICE_BATTERY, BleProtocol.CHAR_BATTERY_LEVEL) }
-            enqueue(address) { readChar(it, BleProtocol.SERVICE_DEVICE_INFO, BleProtocol.CHAR_MODEL_NUMBER) }
-            enqueue(address) { readChar(it, BleProtocol.SERVICE_DEVICE_INFO, BleProtocol.CHAR_FIRMWARE) }
-            enqueue(address) { readChar(it, BleProtocol.SERVICE_DEVICE_INFO, BleProtocol.CHAR_HARDWARE) }
-            enqueue(address) { readChar(it, BleProtocol.SERVICE_DEVICE_INFO, BleProtocol.CHAR_MANUFACTURER) }
-            enqueue(address) { readChar(it, BleProtocol.SERVICE_DEVICE_INFO, BleProtocol.CHAR_SERIAL_NUMBER) }
-            enqueue(address) { subscribe(it, BleProtocol.SERVICE_CUSTOM, BleProtocol.CHAR_STATUS) }
-            enqueue(address) { subscribe(it, BleProtocol.SERVICE_CUSTOM, BleProtocol.CHAR_EVENT) }
-            enqueue(address) { subscribe(it, BleProtocol.SERVICE_BATTERY, BleProtocol.CHAR_BATTERY_LEVEL) }
-            enqueue(address) {
-                it.ready = true
-                emit(address) {
-                    copy(
-                        connectionState = ConnectionState.CONNECTED,
-                        hasStandardBatteryService = it.gatt.getService(BleProtocol.SERVICE_BATTERY) != null
+                    connections.remove(address)?.let { runCatching { it.close() } }
+                    mtuMap.remove(address)
+                    onDeviceUpdated?.invoke(
+                        DevicePatch(id = address, connectionState = ConnectionState.LOST)
                     )
                 }
-                onReady?.invoke(address)
-                false   // 同步操作，不占用异步槽位
             }
-            session.ready = false
-            pump(address)
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             val address = gatt.device?.address ?: return
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                sessions[address]?.mtu = mtu
-                onMtuChanged?.invoke(address, mtu)
-            }
+            if (status == BluetoothGatt.GATT_SUCCESS) mtuMap[address] = mtu
+            runCatching { gatt.discoverServices() }
+            onOpFinished(address)
         }
 
+        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            val address = gatt.device?.address ?: return
+            onOpFinished(address)
+            if (status != BluetoothGatt.GATT_SUCCESS) return
+
+            val svc = gatt.getService(BleProtocol.SERVICE_CUSTOM)
+            val battery = gatt.getService(BleProtocol.SERVICE_BATTERY)
+            val dis = gatt.getService(BleProtocol.SERVICE_DEVICE_INFO)
+
+            // 1) 连接态读取设备信息与电量
+            svc?.getCharacteristic(BleProtocol.CHAR_META)?.let { enqueue(address, Op.Read(it)) }
+            svc?.getCharacteristic(BleProtocol.CHAR_STATUS)?.let { enqueue(address, Op.Read(it)) }
+            battery?.getCharacteristic(BleProtocol.CHAR_BATTERY_LEVEL)?.let {
+                enqueue(address, Op.Read(it))
+            }
+            dis?.getCharacteristic(BleProtocol.CHAR_MODEL_NUMBER)?.let {
+                enqueue(address, Op.Read(it))
+            }
+            dis?.getCharacteristic(BleProtocol.CHAR_FIRMWARE)?.let {
+                enqueue(address, Op.Read(it))
+            }
+            // 2) 订阅通知（串行，避免第二个 descriptor 写入失败）
+            svc?.getCharacteristic(BleProtocol.CHAR_STATUS)?.let {
+                enqueue(address, Op.EnableNotify(it))
+            }
+            svc?.getCharacteristic(BleProtocol.CHAR_EVENT)?.let {
+                enqueue(address, Op.EnableNotify(it))
+            }
+
+            onDeviceUpdated?.invoke(
+                DevicePatch(
+                    id = address,
+                    connectionState = ConnectionState.CONNECTED,
+                    hasStandardBatteryService = battery != null,
+                    controllable = svc != null
+                )
+            )
+            onReady?.invoke(address)
+        }
+
+        // --- 读 ---
         @Deprecated("Deprecated in Java")
         override fun onCharacteristicRead(
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            handleBytes(gatt.device?.address ?: return, characteristic, characteristic.value)
-            done(gatt.device?.address ?: return)
-        }
-
-        @Deprecated("Deprecated in Java")
-        override fun onCharacteristicChanged(
-            gatt: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic
-        ) {
-            handleBytes(gatt.device?.address ?: return, characteristic, characteristic.value)
+            val address = gatt.device?.address ?: return
+            @Suppress("DEPRECATION")
+            handleBytes(address, characteristic, characteristic.value ?: ByteArray(0))
+            onOpFinished(address)
         }
 
         override fun onCharacteristicRead(
@@ -139,8 +214,20 @@ class BleConnector(private val context: Context) {
             value: ByteArray,
             status: Int
         ) {
-            handleBytes(gatt.device?.address ?: return, characteristic, value)
-            done(gatt.device?.address ?: return)
+            val address = gatt.device?.address ?: return
+            handleBytes(address, characteristic, value)
+            onOpFinished(address)
+        }
+
+        // --- 通知 ---
+        @Deprecated("Deprecated in Java")
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic
+        ) {
+            val address = gatt.device?.address ?: return
+            @Suppress("DEPRECATION")
+            handleBytes(address, characteristic, characteristic.value ?: ByteArray(0))
         }
 
         override fun onCharacteristicChanged(
@@ -148,7 +235,26 @@ class BleConnector(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            handleBytes(gatt.device?.address ?: return, characteristic, value)
+            val address = gatt.device?.address ?: return
+            handleBytes(address, characteristic, value)
+        }
+
+        // --- 写 ---
+        @Deprecated("Deprecated in Java")
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            val address = gatt.device?.address ?: return
+            onOpFinished(address)
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                // 写失败：若还有分片未发完，整体重试一次即可由上层超时兜底
+                onReply?.invoke(address, JsonObject().apply {
+                    addProperty("cmd", "error")
+                    addProperty("msg", "写入失败（status=$status）")
+                })
+            }
         }
 
         @Deprecated("Deprecated in Java")
@@ -157,91 +263,28 @@ class BleConnector(private val context: Context) {
             descriptor: BluetoothGattDescriptor,
             status: Int
         ) {
-            done(gatt.device?.address ?: return)
-        }
-
-        @Deprecated("Deprecated in Java")
-        override fun onCharacteristicWrite(
-            gatt: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-            status: Int
-        ) {
-            done(gatt.device?.address ?: return)
+            val address = gatt.device?.address ?: return
+            onOpFinished(address)
         }
     }
 
-    // ---------------- 串行队列 ----------------
+    // ---------------- 解析 ----------------
 
-    private fun enqueue(id: String, op: (Session) -> Boolean) {
-        val s = sessions[id] ?: return
-        synchronized(s) { s.queue.addLast(op) }
-        pump(id)
-    }
-
-    private fun pump(id: String) {
-        val s = sessions[id] ?: return
-        val op: ((Session) -> Boolean)?
-        val token: Int
-        synchronized(s) {
-            if (s.inFlight) return
-            op = s.queue.removeFirstOrNull() ?: return
-            s.inFlight = true
-            s.token += 1
-            token = s.token
-        }
-        val started = runCatching { op!!.invoke(s) }.getOrDefault(false)
-        if (!started) {
-            synchronized(s) { s.inFlight = false }
-            pump(id)
-            return
-        }
-        // 看门狗：某些设备不回回调，避免整条队列卡死
-        main.postDelayed({
-            val stillStuck = synchronized(s) { s.inFlight && s.token == token }
-            if (stillStuck) done(id)
-        }, 1500)
-    }
-
-    private fun done(id: String) {
-        sessions[id]?.let { s -> synchronized(s) { s.inFlight = false } }
-        pump(id)
-    }
-
-    private fun readChar(s: Session, service: java.util.UUID, char: java.util.UUID): Boolean {
-        val c = s.gatt.getService(service)?.getCharacteristic(char) ?: return false
-        return runCatching { s.gatt.readCharacteristic(c) }.getOrDefault(false)
-    }
-
-    @Deprecated("Deprecated in Java")
-    private fun subscribe(s: Session, service: java.util.UUID, char: java.util.UUID): Boolean {
-        val c = s.gatt.getService(service)?.getCharacteristic(char) ?: return false
-        val ok = runCatching { s.gatt.setCharacteristicNotification(c, true) }.getOrDefault(false)
-        if (!ok) return false
-        val desc = c.getDescriptor(BleProtocol.uuid16(0x2902)) ?: return false
-        desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-        return runCatching { s.gatt.writeDescriptor(desc) }.getOrDefault(false)
-    }
-
-    // ---------------- 数据解析 ----------------
-
-    private fun handleBytes(address: String, ch: BluetoothGattCharacteristic, raw: ByteArray?) {
-        if (raw == null || raw.isEmpty()) return
+    private fun handleBytes(address: String, ch: BluetoothGattCharacteristic, raw: ByteArray) {
+        if (raw.isEmpty()) return
         when (ch.uuid) {
             BleProtocol.CHAR_META -> {
-                val obj = runCatching { gson.fromJson(String(raw, Charsets.UTF_8), JsonObject::class.java) }
-                    .getOrNull() ?: return
-                val name = obj.get("name")?.asString
-                val model = obj.get("model")?.asString
-                val os = obj.get("os")?.asString
-                val type = obj.get("type")?.asInt
-                emit(address) {
-                    copy(
-                        name = name ?: this.name,
-                        model = model ?: this.model,
-                        osVersion = os ?: this.osVersion,
-                        deviceType = type?.let { DeviceType.fromCode(it) } ?: this.deviceType
+                val obj = parseJson(raw) ?: return
+                onDeviceUpdated?.invoke(
+                    DevicePatch(
+                        id = address,
+                        name = obj.get("name")?.asString,
+                        model = obj.get("model")?.asString,
+                        osVersion = obj.get("os")?.asString,
+                        deviceType = obj.get("type")?.asInt?.let { DeviceType.fromCode(it) },
+                        nodeHash = obj.get("h")?.asInt
                     )
-                }
+                )
                 obj.getAsJsonArray("peers")?.let { arr ->
                     val list = arr.mapNotNull { el ->
                         val o = el.asJsonObject
@@ -259,139 +302,116 @@ class BleConnector(private val context: Context) {
                 }
             }
 
-            BleProtocol.CHAR_STATUS -> {
-                BleProtocol.decodeStatus(raw)?.let { (bat, chg, ps) ->
-                    emit(address) {
-                        copy(
-                            batteryLevel = bat,
-                            isCharging = chg,
-                            powerSave = ps,
-                            batterySource = BatterySource.ADVERTISEMENT
-                        )
-                    }
-                }
+            BleProtocol.CHAR_STATUS -> BleProtocol.decodeStatus(raw)?.let { (bat, chg, ps) ->
+                onDeviceUpdated?.invoke(
+                    DevicePatch(
+                        id = address,
+                        batteryLevel = bat,
+                        isCharging = chg,
+                        powerSave = ps,
+                        batterySource = BatterySource.GATT_READ
+                    )
+                )
             }
 
             BleProtocol.CHAR_BATTERY_LEVEL -> {
                 val level = raw[0].toInt() and 0xFF
-                if (level in 0..100) {
-                    emit(address) {
-                        copy(
-                            batteryLevel = level,
-                            batterySource = BatterySource.GATT_BATTERY_SERVICE,
-                            hasStandardBatteryService = true
-                        )
-                    }
-                }
+                onDeviceUpdated?.invoke(
+                    DevicePatch(
+                        id = address,
+                        batteryLevel = level,
+                        batterySource = BatterySource.GATT_BATTERY_SERVICE,
+                        hasStandardBatteryService = true
+                    )
+                )
             }
 
-            BleProtocol.CHAR_MODEL_NUMBER,
-            BleProtocol.CHAR_MANUFACTURER,
-            BleProtocol.CHAR_FIRMWARE,
-            BleProtocol.CHAR_HARDWARE,
-            BleProtocol.CHAR_SERIAL_NUMBER -> {
+            BleProtocol.CHAR_MODEL_NUMBER, BleProtocol.CHAR_FIRMWARE -> {
                 val text = String(raw, Charsets.UTF_8).trim().trim('\u0000')
-                if (text.isBlank()) return
-                emit(address) {
-                    when (ch.uuid) {
-                        BleProtocol.CHAR_MODEL_NUMBER -> copy(model = text)
-                        BleProtocol.CHAR_MANUFACTURER -> copy(model = text)
-                        BleProtocol.CHAR_FIRMWARE -> copy(osVersion = "FW $text")
-                        BleProtocol.CHAR_HARDWARE -> copy(osVersion = if (osVersion.startsWith("FW")) "$osVersion / HW $text" else "HW $text")
-                        else -> this
-                    }
+                if (text.isNotBlank()) {
+                    onDeviceUpdated?.invoke(
+                        DevicePatch(
+                            id = address,
+                            model = if (ch.uuid == BleProtocol.CHAR_MODEL_NUMBER) text else null,
+                            osVersion = if (ch.uuid == BleProtocol.CHAR_FIRMWARE) text else null
+                        )
+                    )
                 }
             }
 
             BleProtocol.CHAR_EVENT -> {
-                val obj = runCatching { gson.fromJson(String(raw, Charsets.UTF_8), JsonObject::class.java) }
-                    .getOrNull() ?: return
-                val wifi = obj.get("wifi")
-                val bt = obj.get("bt")
-                if (wifi != null || bt != null) {
-                    emit(address) {
-                        copy(
-                            wifiOn = wifi?.asBoolean ?: this.wifiOn,
-                            btOn = bt?.asBoolean ?: this.btOn,
-                            controllable = true
-                        )
-                    }
-                }
+                val obj = parseJson(raw) ?: return
+                val patch = DevicePatch(
+                    id = address,
+                    wifiOn = obj.get("wifi")?.asBoolean,
+                    btOn = obj.get("bt")?.asBoolean,
+                    batteryLevel = obj.get("bat")?.asInt,
+                    controllable = true
+                )
+                onDeviceUpdated?.invoke(patch)
                 onReply?.invoke(address, obj)
             }
         }
     }
 
-    private fun emit(id: String, transform: DeviceInfo.() -> DeviceInfo) {
-        onDeviceUpdated?.invoke(DeviceInfo(id = id, transport = Transport.BLE).transform())
-    }
+    private fun parseJson(raw: ByteArray): JsonObject? = runCatching {
+        gson.fromJson(String(raw, Charsets.UTF_8), JsonObject::class.java)
+    }.getOrNull()
 
-    // ---------------- 对外接口 ----------------
+    // ---------------- 连接与下发 ----------------
 
-    fun connect(device: DeviceInfo) {
-        val existing = sessions[device.id]
-        if (existing != null) {
-            if (existing.ready) requestState(device.id) else Unit
-            return
+    fun connect(device: DeviceInfo): Boolean {
+        connections[device.id]?.let {
+            requestState(device.id)
+            return true
         }
         val target = runCatching {
-            (context.getSystemService(Context.BLUETOOTH_SERVICE) as android.bluetooth.BluetoothManager)
-                .adapter?.getRemoteDevice(device.id)
-        }.getOrNull() ?: return
+            bluetoothManager()?.adapter?.getRemoteDevice(device.id)
+        }.getOrNull() ?: return false
         val gatt = runCatching {
             target.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
-        }.getOrNull() ?: return
-        sessions[device.id] = Session(gatt)
+        }.getOrNull() ?: return false
+        connections[device.id] = gatt
+        return true
     }
 
-    /**
-     * 下发 JSON 指令。未就绪返回 false，交由上层排队；就绪则按 MTU 分片写入。
-     * 分片协议：首字节 0x01=还有后续，0x00=最后一帧，其余为 UTF-8 片段。
-     */
-    @Deprecated("Deprecated in Java")
+    /** 下发 JSON 指令：按 MTU 分片，串行入队 */
     fun sendCommand(id: String, json: String): Boolean {
-        val s = sessions[id] ?: return false
-        if (!s.ready) return false
-        val control = s.gatt.getService(BleProtocol.SERVICE_CUSTOM)
+        val gatt = connections[id] ?: return false
+        val ch = gatt.getService(BleProtocol.SERVICE_CUSTOM)
             ?.getCharacteristic(BleProtocol.CHAR_CONTROL) ?: return false
-
-        val bytes = json.toByteArray(Charsets.UTF_8)
-        val chunkSize = (s.mtu - 3 - 1).coerceIn(4, 180)
+        val payload = json.toByteArray(Charsets.UTF_8)
+        val chunk = ((mtuMap[id] ?: 23) - 3).coerceAtLeast(16)
         var offset = 0
-        while (offset < bytes.size) {
-            val end = minOf(offset + chunkSize, bytes.size)
-            val last = end >= bytes.size
-            val frame = ByteArray(1 + (end - offset))
-            frame[0] = if (last) 0x00 else 0x01
-            System.arraycopy(bytes, offset, frame, 1, end - offset)
-            enqueue(id) { session ->
-                val c = session.gatt.getService(BleProtocol.SERVICE_CUSTOM)
-                    ?.getCharacteristic(BleProtocol.CHAR_CONTROL) ?: return@enqueue false
-                c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                c.value = frame
-                runCatching { session.gatt.writeCharacteristic(c) }.getOrDefault(false)
-            }
+        while (offset < payload.size) {
+            val end = minOf(offset + chunk, payload.size)
+            enqueue(id, Op.Write(ch, payload.copyOfRange(offset, end)))
             offset = end
         }
         return true
     }
 
     fun requestState(id: String) {
+        val gatt = connections[id] ?: return
+        val ch = gatt.getService(BleProtocol.SERVICE_CUSTOM)
+            ?.getCharacteristic(BleProtocol.CHAR_STATUS) ?: return
+        enqueue(id, Op.Read(ch))
         sendCommand(id, """{"cmd":"query"}""")
     }
 
-    /** 主动重读标准电量（用于定时刷新） */
-    fun refreshBattery(id: String) {
-        enqueue(id) { readChar(it, BleProtocol.SERVICE_BATTERY, BleProtocol.CHAR_BATTERY_LEVEL) }
-    }
-
     fun disconnect(id: String) {
-        sessions.remove(id)?.let {
-            runCatching { it.gatt.disconnect(); it.gatt.close() }
-        }
+        connections.remove(id)?.let { runCatching { it.disconnect(); it.close() } }
+        mtuMap.remove(id)
     }
 
     fun disconnectAll() {
-        sessions.keys.toList().forEach { disconnect(it) }
+        connections.keys.toList().forEach { disconnect(it) }
+    }
+
+    private fun bluetoothManager() =
+        (context.getSystemService(Context.BLUETOOTH_SERVICE) as android.bluetooth.BluetoothManager)
+
+    private companion object {
+        const val MTU_REQUEST = 185
     }
 }

@@ -129,7 +129,7 @@ Para publicar: crie uma Release com etiqueta `v2.3.0` e anexe `BatteryLink-v2.3.
 
 ## Autor
 
-**Made by Banana** — Songyuanhong, Huai'an, Jiangsu, China
+**Made by Banana**
 
 - GitHub: <https://github.com/Songyuanhong-nnn>
 - Site do projeto: <https://songyuanhong-nnn.github.io/HuiYE/>

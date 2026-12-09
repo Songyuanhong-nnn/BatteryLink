@@ -49,6 +49,14 @@ class BlePeripheral(
     private val notifyDevices = mutableSetOf<BluetoothDevice>()
     private var advertising = false
 
+    /** 分片重组缓冲：客户端按 MTU 分片写入，收到可解析的完整 JSON 才执行 */
+    private val rxBuffers = HashMap<String, StringBuilder>()
+    /** 最近一次回执，供未订阅通知的客户端直接读取 */
+    private val lastEvent = HashMap<String, String>()
+
+    /** 广播启动失败时上报（例如数据超长、权限缺失），避免静默失败 */
+    var onAdvertisingFailed: ((reason: String) -> Unit)? = null
+
     var deviceType: DeviceType = DeviceMonitor.deviceType(context)
 
     /** 收到指令：fromAddress, 指令 JSON, 回执函数 */
@@ -57,12 +65,25 @@ class BlePeripheral(
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartFailure(errorCode: Int) {
             advertising = false
+            onAdvertisingFailed?.invoke(
+                when (errorCode) {
+                    ADVERTISE_FAILED_DATA_TOO_LARGE -> "广播数据超长（$errorCode）"
+                    ADVERTISE_FAILED_TOO_MANY_ADVERTISERS -> "广播实例已达上限（$errorCode）"
+                    ADVERTISE_FAILED_ALREADY_STARTED -> "广播已在运行（$errorCode）"
+                    ADVERTISE_FAILED_FEATURE_UNSUPPORTED -> "设备不支持 BLE 广播（$errorCode）"
+                    ADVERTISE_FAILED_INTERNAL_ERROR -> "蓝牙栈内部错误（$errorCode）"
+                    else -> "广播启动失败（$errorCode）"
+                }
+            )
         }
     }
 
     private val serverCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_DISCONNECTED) notifyDevices.remove(device)
+            if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                notifyDevices.remove(device)
+                rxBuffers.remove(device.address)
+            }
         }
 
         override fun onCharacteristicReadRequest(
@@ -75,6 +96,9 @@ class BlePeripheral(
                 BleProtocol.CHAR_META -> metaJson().toByteArray(Charsets.UTF_8)
                 BleProtocol.CHAR_STATUS -> currentStatus()
                 BleProtocol.CHAR_BATTERY_LEVEL -> byteArrayOf(currentBattery().toByte())
+                BleProtocol.CHAR_EVENT -> (lastEvent[device.address] ?: "{}").toByteArray(Charsets.UTF_8)
+                BleProtocol.CHAR_MODEL_NUMBER -> DeviceMonitor.modelName().toByteArray(Charsets.UTF_8)
+                BleProtocol.CHAR_FIRMWARE -> DeviceMonitor.osVersion().toByteArray(Charsets.UTF_8)
                 else -> ByteArray(0)
             }
             gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
@@ -89,9 +113,13 @@ class BlePeripheral(
             offset: Int,
             value: ByteArray?
         ) {
-            if (characteristic.uuid == BleProtocol.CHAR_CONTROL && value != null && value.isNotEmpty()) {
-                // 分片重组：首字节 0x01=续片，0x00=末片；直接以 '{' 开头视为单帧 JSON（兼容旧客户端）
-                val json = reassembleControl(device.address, value)
+            if (characteristic.uuid == BleProtocol.CHAR_CONTROL && value != null) {
+                val assembled = appendChunk(device.address, value)
+                val json = assembled?.let { text ->
+                    runCatching {
+                        gson.fromJson(text, JsonObject::class.java)
+                    }.getOrNull()
+                }
                 if (json != null) {
                     val from = device.address
                     onCommand?.invoke(from, json) { reply -> notifyEvent(device, reply) }
@@ -128,6 +156,15 @@ class BlePeripheral(
         }.getOrDefault(false)
     }
 
+    /** 蓝牙关闭再打开后重新挂载 GATT Server 与广播 */
+    fun restart() {
+        runCatching { gattServer?.close() }
+        gattServer = null
+        notifyDevices.clear()
+        rxBuffers.clear()
+        start()
+    }
+
     private fun openServer() {
         if (gattServer != null) return
         gattServer = bluetoothManager.openGattServer(context, serverCallback) ?: return
@@ -154,9 +191,24 @@ class BlePeripheral(
         )
         battery.addCharacteristic(readNotify(BleProtocol.CHAR_BATTERY_LEVEL))
 
+        // 标准设备信息服务：对端可直接读到型号与固件，不依赖自定义协议
+        val deviceInfo = BluetoothGattService(
+            BleProtocol.SERVICE_DEVICE_INFO,
+            BluetoothGattService.SERVICE_TYPE_PRIMARY
+        )
+        deviceInfo.addCharacteristic(readOnly(BleProtocol.CHAR_MODEL_NUMBER))
+        deviceInfo.addCharacteristic(readOnly(BleProtocol.CHAR_FIRMWARE))
+
         gattServer?.addService(custom)
         gattServer?.addService(battery)
+        gattServer?.addService(deviceInfo)
     }
+
+    private fun readOnly(uuid: java.util.UUID) = BluetoothGattCharacteristic(
+        uuid,
+        BluetoothGattCharacteristic.PROPERTY_READ,
+        BluetoothGattCharacteristic.PERMISSION_READ
+    )
 
     private fun readNotify(uuid: java.util.UUID) = BluetoothGattCharacteristic(
         uuid,
@@ -222,27 +274,8 @@ class BlePeripheral(
         }
     }
 
-    private val controlBuffers = HashMap<String, java.io.ByteArrayOutputStream>()
-
-    /** 返回完整 JSON 时触发；分片未收齐返回 null */
-    private fun reassembleControl(address: String, value: ByteArray): JsonObject? {
-        val first = value[0].toInt() and 0xFF
-        val rawJson = first == '{'.code // 0x7B
-        if (rawJson) {
-            return runCatching {
-                gson.fromJson(String(value, Charsets.UTF_8), JsonObject::class.java)
-            }.getOrNull()
-        }
-        val buffer = controlBuffers.getOrPut(address) { java.io.ByteArrayOutputStream() }
-        buffer.write(value, 1, value.size - 1)
-        if (first == 0x01) return null          // 还有后续
-        val text = buffer.toString("UTF-8")
-        buffer.reset()
-        controlBuffers.remove(address)
-        return runCatching { gson.fromJson(text, JsonObject::class.java) }.getOrNull()
-    }
-
     private fun notifyEvent(device: BluetoothDevice, json: String) {
+        lastEvent[device.address] = json
         val ch = gattServer?.getService(BleProtocol.SERVICE_CUSTOM)
             ?.getCharacteristic(BleProtocol.CHAR_EVENT) ?: return
         runCatching {
@@ -250,6 +283,23 @@ class BlePeripheral(
             ch.value = json.toByteArray(Charsets.UTF_8)
             gattServer?.notifyCharacteristicChanged(device, ch, false)
         }
+    }
+
+    /**
+     * 分片重组：客户端按 MTU 分片写入同一特征值。
+     * 以"能否解析为完整 JSON"作为边界，避免引入额外帧头。
+     */
+    private fun appendChunk(address: String, chunk: ByteArray): String? {
+        val sb = rxBuffers.getOrPut(address) { StringBuilder() }
+        sb.append(String(chunk, Charsets.UTF_8))
+        if (sb.length > MAX_COMMAND_CHARS) {
+            rxBuffers.remove(address)
+            return null
+        }
+        val text = sb.toString().trim()
+        val complete = runCatching { gson.fromJson(text, JsonObject::class.java) }.isSuccess
+        if (complete) rxBuffers.remove(address)
+        return if (complete) text else null
     }
 
     fun metaJson(): String {
@@ -287,5 +337,11 @@ class BlePeripheral(
         runCatching { gattServer?.close() }
         gattServer = null
         notifyDevices.clear()
+        rxBuffers.clear()
+        lastEvent.clear()
+    }
+
+    private companion object {
+        const val MAX_COMMAND_CHARS = 4096
     }
 }

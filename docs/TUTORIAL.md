@@ -60,7 +60,7 @@ keytool -genkeypair -v \
   -alias batterylink \
   -keyalg RSA -keysize 2048 -validity 10000 \
   -storepass batterylink -keypass batterylink \
-  -dname "CN=Banana, OU=BatteryLink, O=Banana, L=Huaian, ST=Jiangsu, C=CN"
+  -dname "CN=Banana, OU=BatteryLink, O=Banana, C=CN"
 ```
 
 `app/build.gradle.kts` 已配置：

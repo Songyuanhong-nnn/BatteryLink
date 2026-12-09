@@ -50,7 +50,7 @@ BatteryLink は「バッテリー残量を見る」ことをリアルタイム�
 
 ## クイックスタート
 
-1. [Releases](https://github.com/Songyuanhong-nnn/BatteryLink/releases/latest) から `BatteryLink-v2.3.0.apk` をダウンロード、またはアプリ内「設定 → 更新」から直接更新。
+1. [Releases](https://github.com/Songyuanhong-nnn/BatteryLink/releases/latest) から `BatteryLink-v2.2.0.apk` をダウンロード、またはアプリ内「設定 → 更新」から直接更新。
 2. Android 端末 2 台以上にインストールし、Bluetooth と通知の権限を許可。
 3. 相手端末が一覧に現れたら詳細を開き「ペアリングを要求」。**相手端末にダイアログが出るので、本人が「同意」を押す必要があります。**
 4. 自動化したい場合は「ルール」タブで作成。
@@ -129,7 +129,7 @@ GET https://api.github.com/repos/Songyuanhong-nnn/BatteryLink/releases/latest
 
 ## 作者
 
-**Made by Banana** — Songyuanhong（中国 江蘇省 淮安）
+**Made by Banana**
 
 - GitHub: <https://github.com/Songyuanhong-nnn>
 - プロジェクトサイト: <https://songyuanhong-nnn.github.io/HuiYE/>

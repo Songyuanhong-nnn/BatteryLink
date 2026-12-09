@@ -129,7 +129,7 @@ Neue Version: Release mit Tag `v2.3.0` anlegen und `BatteryLink-v2.3.0.apk` anhÃ
 
 ## Autor
 
-**Made by Banana** â€” Songyuanhong, Huai'an, Jiangsu, China
+**Made by Banana**
 
 - GitHub: <https://github.com/Songyuanhong-nnn>
 - Projektseite: <https://songyuanhong-nnn.github.io/HuiYE/>
