@@ -98,9 +98,27 @@ class UpdateChecker(private val context: Context) {
         return false
     }
 
-    /** 便于设置页展示：把 release notes 截断 */
-    fun preview(notes: String, limit: Int = 240): String {
-        val clean = notes.replace("\r", "").trim()
+    /** 把 release notes 的 Markdown 压成纯文本预览 */
+    fun preview(notes: String, limit: Int = 260): String {
+        val clean = notes.replace("\r", "")
+            .lineSequence()
+            .map { it.trim() }
+            .filter { line ->
+                line.isNotEmpty() &&
+                    !line.startsWith("|---") &&
+                    !line.matches(Regex("^[-|:\\s]+$"))
+            }
+            .map { line ->
+                line.replace(Regex("^#{1,6}\\s*"), "")
+                    .replace("**", "")
+                    .replace("`", "")
+                    .removePrefix("|")
+                    .removeSuffix("|")
+                    .replace(" | ", " · ")
+                    .trim()
+            }
+            .joinToString("\n")
+            .replace(Regex("\n{3,}"), "\n\n")
         return if (clean.length <= limit) clean else clean.take(limit) + "…"
     }
 
