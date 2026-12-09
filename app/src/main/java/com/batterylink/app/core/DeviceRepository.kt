@@ -507,6 +507,7 @@ class DeviceRepository(val context: Context) {
         hop = Hop.SELF,
         nodeHash = identity.hash,
         controllable = true,
+        batterySource = BatterySource.LOCAL,
         wifiOn = runCatching {
             (context.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager)
                 .isWifiEnabled
