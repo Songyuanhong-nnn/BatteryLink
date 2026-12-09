@@ -444,7 +444,7 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            TextButton(onClick = { repo.setPaired(d.id, false) }) {
+                            TextButton(onClick = { repo.unpair(d.id) }) {
                                 Text("解除", color = MaterialTheme.colorScheme.error)
                             }
                         }

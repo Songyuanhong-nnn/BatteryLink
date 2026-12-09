@@ -9,6 +9,7 @@ import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothProfile
 import android.content.Context
 import com.batterylink.app.core.BleProtocol
+import com.batterylink.app.model.BatterySource
 import com.batterylink.app.model.ConnectionState
 import com.batterylink.app.model.DeviceInfo
 import com.batterylink.app.model.DeviceType
@@ -25,11 +26,15 @@ import com.google.gson.JsonObject
 class BleConnector(private val context: Context) {
 
     private val connections = HashMap<String, BluetoothGatt>()
+    private val mtuMap = HashMap<String, Int>()
     private val gson = Gson()
 
     var onDeviceUpdated: ((DeviceInfo) -> Unit)? = null
     var onPeers: ((hostId: String, peers: List<PeerSummary>) -> Unit)? = null
     var onReply: ((fromId: String, json: JsonObject) -> Unit)? = null
+
+    /** 服务发现完成、特征值已订阅 —— 此时才能安全下发指令 */
+    var onReady: ((id: String) -> Unit)? = null
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
@@ -49,13 +54,29 @@ class BleConnector(private val context: Context) {
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) return
-            val svc = gatt.getService(BleProtocol.SERVICE_CUSTOM) ?: return
-            svc.getCharacteristic(BleProtocol.CHAR_META)?.let { gatt.readCharacteristic(it) }
-            svc.getCharacteristic(BleProtocol.CHAR_STATUS)?.let { subscribe(gatt, it) }
-            svc.getCharacteristic(BleProtocol.CHAR_EVENT)?.let { subscribe(gatt, it) }
+            val address = gatt.device?.address ?: return
+            val svc = gatt.getService(BleProtocol.SERVICE_CUSTOM)
+            if (svc != null) {
+                svc.getCharacteristic(BleProtocol.CHAR_META)?.let { gatt.readCharacteristic(it) }
+                svc.getCharacteristic(BleProtocol.CHAR_STATUS)?.let { subscribe(gatt, it) }
+                svc.getCharacteristic(BleProtocol.CHAR_EVENT)?.let { subscribe(gatt, it) }
+            }
             gatt.getService(BleProtocol.SERVICE_BATTERY)
                 ?.getCharacteristic(BleProtocol.CHAR_BATTERY_LEVEL)
                 ?.let { gatt.readCharacteristic(it) }
+            emit(address) {
+                copy(
+                    connectionState = ConnectionState.CONNECTED,
+                    hasStandardBatteryService = gatt.getService(BleProtocol.SERVICE_BATTERY) != null
+                )
+            }
+            // 服务就绪后才允许下发排队指令
+            onReady?.invoke(address)
+        }
+
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            val address = gatt.device?.address ?: return
+            if (status == BluetoothGatt.GATT_SUCCESS) mtuMap[address] = mtu
         }
 
         @Deprecated("Deprecated in Java")
@@ -141,13 +162,24 @@ class BleConnector(private val context: Context) {
             BleProtocol.CHAR_STATUS -> {
                 BleProtocol.decodeStatus(raw)?.let { (bat, chg, ps) ->
                     emit(address) {
-                        copy(batteryLevel = bat, isCharging = chg, powerSave = ps)
+                        copy(
+                            batteryLevel = bat,
+                            isCharging = chg,
+                            powerSave = ps,
+                            batterySource = BatterySource.ADVERTISEMENT
+                        )
                     }
                 }
             }
             BleProtocol.CHAR_BATTERY_LEVEL -> {
                 val level = raw.firstOrNull()?.toInt()?.and(0xFF) ?: return
-                emit(address) { copy(batteryLevel = level) }
+                emit(address) {
+                    copy(
+                        batteryLevel = level,
+                        batterySource = BatterySource.GATT_BATTERY_SERVICE,
+                        hasStandardBatteryService = true
+                    )
+                }
             }
             BleProtocol.CHAR_EVENT -> {
                 val obj = runCatching { gson.fromJson(String(raw, Charsets.UTF_8), JsonObject::class.java) }
@@ -192,7 +224,9 @@ class BleConnector(private val context: Context) {
         val ch = gatt.getService(BleProtocol.SERVICE_CUSTOM)
             ?.getCharacteristic(BleProtocol.CHAR_CONTROL) ?: return false
         val bytes = json.toByteArray(Charsets.UTF_8)
-        if (bytes.size > 180) return false
+        // 未协商 MTU 时默认 23，可用载荷仅 20 字节；超出会被系统静默截断
+        val limit = (mtuMap[id] ?: 23) - 3
+        if (bytes.size > limit) return false
         ch.value = bytes
         ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         return runCatching { gatt.writeCharacteristic(ch) }.getOrDefault(false)

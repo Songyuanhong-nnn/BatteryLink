@@ -37,6 +37,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -158,6 +159,7 @@ private fun MainScaffold(onRequestIgnoreBattery: () -> Unit) {
     var tab by remember { mutableIntStateOf(0) }
     var query by remember { mutableStateOf("") }
     var alert by remember { mutableStateOf<AlertCenter.Alert?>(null) }
+    val pairRequest by repo.pairRequest.collectAsState()
 
     LaunchedEffect(Unit) {
         repo.alerts.events.collect { alert = it }
@@ -241,6 +243,29 @@ private fun MainScaffold(onRequestIgnoreBattery: () -> Unit) {
             text = { Text(a.message) },
             confirmButton = {
                 TextButton(onClick = { alert = null }) { Text("知道了") }
+            }
+        )
+    }
+
+    // 被匹配方确认：必须本人同意才建立信任，避免任意设备静默取得控制权
+    pairRequest?.let { req ->
+        AlertDialog(
+            onDismissRequest = { repo.rejectPendingPair() },
+            title = { Text("配对请求") },
+            text = {
+                Text(
+                    "${req.name} 请求与你的设备配对，配对后可远程刷新状态、" +
+                        "打开系统面板、开关手电筒、震动、调节音量，甚至关闭本应用。\n\n" +
+                        "仅在确认对方身份后同意。拒绝不会泄露任何信息。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { repo.approvePendingPair() }) { Text("同意") }
+            },
+            dismissButton = {
+                TextButton(onClick = { repo.rejectPendingPair() }) {
+                    Text("拒绝", color = androidx.compose.material3.MaterialTheme.colorScheme.error)
+                }
             }
         )
     }

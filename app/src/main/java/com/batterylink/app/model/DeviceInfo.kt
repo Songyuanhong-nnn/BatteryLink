@@ -37,6 +37,18 @@ enum class ConnectionState(val label: String) {
 }
 
 /**
+ * 电量数据来源 —— 决定该读数可信度与刷新频率。
+ * 手环等私有协议设备通常只能拿到 RELAY_REPORT 甚至 UNKNOWN。
+ */
+enum class BatterySource(val label: String) {
+    LOCAL("本机系统"),
+    ADVERTISEMENT("BLE 广播帧"),
+    GATT_BATTERY_SERVICE("标准电池服务 0x180F"),
+    RELAY_REPORT("中继设备上报"),
+    UNKNOWN("未获取");
+}
+
+/**
  * 一台被观测设备的状态快照。
  * id 为通道内标识（BLE=MAC，LAN=lan:<nodeId>）；nodeHash 是跨通道稳定指纹。
  */
@@ -64,7 +76,13 @@ data class DeviceInfo(
     val controllable: Boolean = false,
     val wifiOn: Boolean = false,
     val btOn: Boolean = false,
-    val threshold: Int = 20
+    val threshold: Int = 20,
+    /** 电量来源，用于 UI 标注与限制说明 */
+    val batterySource: BatterySource = BatterySource.UNKNOWN,
+    /** 对端是否暴露标准 Battery Service（0x180F），可尝试直读 */
+    val hasStandardBatteryService: Boolean = false,
+    /** 已发出配对请求、等待对端确认 */
+    val pairingPending: Boolean = false
 ) {
     val displayName: String
         get() = alias?.takeIf { it.isNotBlank() } ?: name

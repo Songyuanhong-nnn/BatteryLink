@@ -47,26 +47,49 @@ class RemoteControl(
     /** 配对握手成功（对方已信任本机） */
     var onPeerTrusted: ((id: String, name: String) -> Unit)? = null
 
+    /** 收到配对请求，交由 UI 让用户确认（不自动信任） */
+    var onPairRequest: ((id: String, name: String, hash: Int, reply: (String) -> Unit) -> Unit)? = null
+
     /** 本机状态变化，通知 UI/上层 */
     var onNotice: ((String) -> Unit)? = null
 
     private val prefs = context.getSharedPreferences("batterylink", Context.MODE_PRIVATE)
 
+    /** 被请求方确认同意后调用：建立信任并回 pair_ack */
+    fun approvePair(id: String, name: String, hash: Int, reply: (String) -> Unit) {
+        store.trust(id, hash, name)
+        onPeerTrusted?.invoke(id, name)
+        reply(
+            JsonObject().apply {
+                addProperty("cmd", "pair_ack")
+                addProperty("id", identity.nodeId)
+                addProperty("h", identity.hash)
+                addProperty("name", identity.alias ?: DeviceMonitor.displayName(context))
+            }.toString()
+        )
+    }
+
+    fun rejectPair(id: String, reply: (String) -> Unit) {
+        reply(error("用户已拒绝配对"))
+        onNotice?.invoke("已拒绝 $id 的配对请求")
+    }
+
     fun handle(fromId: String, json: JsonObject, reply: (String) -> Unit) {
         val cmd = json.get("cmd")?.asString ?: json.get("t")?.asString ?: return
-        val trusted = store.trustedIds().contains(fromId) || prefs.getBoolean("open_control", false)
+        val peerHash = json.get("h")?.asInt ?: 0
+        val trusted = store.isTrusted(fromId, peerHash) || prefs.getBoolean("open_control", false)
 
         when (cmd) {
             "pair_request" -> {
-                store.profileFor(fromId, json.get("h")?.asInt ?: 0)?.let {
-                    store.setTrusted(fromId, true)
-                }
                 val name = json.get("name")?.asString ?: fromId
-                onPeerTrusted?.invoke(fromId, name)
-                reply(stateJson().apply { addProperty("cmd", "pair_ack") }.toString())
+                if (store.isTrusted(fromId, peerHash)) {
+                    approvePair(fromId, name, peerHash, reply)
+                } else {
+                    onPairRequest?.invoke(fromId, name, peerHash, reply)
+                }
             }
             "pair_ack" -> {
-                store.setTrusted(fromId, true)
+                store.trust(fromId, peerHash, json.get("name")?.asString ?: fromId)
                 onPeerTrusted?.invoke(fromId, json.get("name")?.asString ?: fromId)
             }
             "query", "refresh" -> reply(stateJson().apply { addProperty("cmd", "state") }.toString())

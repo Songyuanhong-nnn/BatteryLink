@@ -5,6 +5,7 @@ import com.batterylink.app.ble.BleConnector
 import com.batterylink.app.ble.BlePeripheral
 import com.batterylink.app.ble.BleScanner
 import com.batterylink.app.control.RemoteControl
+import com.batterylink.app.model.BatterySource
 import com.batterylink.app.model.ConnectionState
 import com.batterylink.app.model.DeviceInfo
 import com.batterylink.app.model.DeviceType
@@ -67,10 +68,9 @@ class DeviceRepository(val context: Context) {
         }
 
         bleScanner.onDeviceFound = { upsert(it) }
-        bleConnector.onDeviceUpdated = { patch ->
-            mergePatch(patch)
-            if (patch.connectionState == ConnectionState.CONNECTED) flushPending(patch.id)
-        }
+        bleConnector.onDeviceUpdated = { patch -> mergePatch(patch) }
+        // 关键修复：指令必须等 GATT 服务发现完成后再发，否则特征值句柄未就绪、写入静默失败
+        bleConnector.onReady = { id -> flushPending(id) }
         bleConnector.onPeers = { hostId, peers -> applyPeers(hostId, peers) }
         bleConnector.onReply = { fromId, json -> handleReply(fromId, json) }
 
@@ -87,6 +87,43 @@ class DeviceRepository(val context: Context) {
         remoteControl.onStopRequested = { requestSelfStop() }
         remoteControl.onPeerTrusted = { id, name -> onPeerTrusted(id, name) }
         remoteControl.onNotice = { msg -> alerts.toast(msg) }
+        remoteControl.onPairRequest = { id, name, hash, reply ->
+            pendingPairRequest = PendingPair(id, name, hash, reply)
+            _pairRequest.value = pendingPairRequest
+            alerts.raise(
+                key = "pair:$id",
+                title = "配对请求",
+                message = "$name 请求与你的设备配对并获取控制权限，请确认。",
+                notifyId = 3600
+            )
+        }
+    }
+
+    /** 待用户确认的配对请求（UI 弹窗用） */
+    data class PendingPair(
+        val id: String,
+        val name: String,
+        val hash: Int,
+        val reply: (String) -> Unit
+    )
+
+    private var pendingPairRequest: PendingPair? = null
+    private val _pairRequest = MutableStateFlow<PendingPair?>(null)
+    val pairRequest: StateFlow<PendingPair?> = _pairRequest.asStateFlow()
+
+    fun approvePendingPair() {
+        val p = pendingPairRequest ?: return
+        remoteControl.approvePair(p.id, p.name, p.hash, p.reply)
+        pendingPairRequest = null
+        _pairRequest.value = null
+        alerts.toast("已同意 ${p.name} 的配对请求")
+    }
+
+    fun rejectPendingPair() {
+        val p = pendingPairRequest ?: return
+        remoteControl.rejectPair(p.id, p.reply)
+        pendingPairRequest = null
+        _pairRequest.value = null
     }
 
     // ---------------- 生命周期 ----------------
@@ -150,22 +187,44 @@ class DeviceRepository(val context: Context) {
 
     // ---------------- 用户操作 ----------------
 
-    fun setPaired(id: String, paired: Boolean) {
-        merged[id]?.let { merged[id] = it.copy(paired = paired, trusted = paired) }
-        val profile = store.profileFor(id, merged[id]?.nodeHash ?: 0)
-        if (profile != null) {
-            store.setPaired(profile.id, paired)
+    /**
+     * 发起配对：只发送请求，**不预先置为已信任**。
+     * 必须等对端用户点"同意"回 pair_ack 后才建立信任，
+     * 否则会出现"本机显示已配对、对端仍拒绝指令"的错位。
+     */
+    fun requestPair(id: String) {
+        val device = merged[id] ?: return
+        if (device.hop == Hop.RELAY) {
+            alerts.toast("间接设备不支持配对，请在其上级设备上操作")
+            return
         }
-        if (paired) {
-            sendCommand(id, """{"cmd":"pair_request","name":"${identity.alias ?: identity.nodeId}"}""")
-            connectDevice(id)
-        } else {
-            bleConnector.disconnect(id)
-        }
+        merged[id] = device.copy(pairingPending = true, paired = false, trusted = false)
+        val payload = JsonObject().apply {
+            addProperty("cmd", "pair_request")
+            addProperty("id", identity.nodeId)
+            addProperty("h", identity.hash)
+            addProperty("name", identity.alias ?: DeviceMonitor.displayName(context))
+            addProperty("model", DeviceMonitor.modelName())
+        }.toString()
+        val ok = sendCommand(id, payload)
+        if (device.transport == Transport.BLE) connectDevice(id)
+        alerts.toast(
+            if (ok) "已向 ${device.displayName} 发送配对请求，请在对端点「同意」"
+            else "请求已排队，待连接建立后自动发送"
+        )
         publish()
     }
 
-    fun isPaired(id: String): Boolean = merged[id]?.paired ?: false
+    fun unpair(id: String) {
+        merged[id]?.let {
+            merged[id] = it.copy(paired = false, trusted = false, pairingPending = false)
+        }
+        store.untrust(id, merged[id]?.nodeHash ?: 0)
+        bleConnector.disconnect(id)
+        publish()
+    }
+
+    fun isPaired(id: String): Boolean = merged[id]?.trusted ?: false
 
     fun rename(id: String, alias: String?) {
         merged[id]?.let {
@@ -201,12 +260,18 @@ class DeviceRepository(val context: Context) {
             Transport.BLE -> {
                 val ok = bleConnector.sendCommand(device.id, json)
                 if (!ok) {
+                    // 未连接或 MTU 不足：排队并在 onReady 时补发，同时确保建立连接
                     pendingCommands[device.id] = json
                     bleConnector.connect(device)
                 }
                 ok
             }
             Transport.LAN -> {
+                // LAN 为无连接 UDP，只要节点在线即可发；离线则不入队，避免误判成功
+                if (!device.isOnline) {
+                    alerts.toast("${device.displayName} 当前离线，指令未发送")
+                    return false
+                }
                 lanTransport.sendCommand(device.id.removePrefix("lan:"), json)
                 true
             }
@@ -237,6 +302,9 @@ class DeviceRepository(val context: Context) {
                 deviceType = if (dev.deviceType != DeviceType.UNKNOWN) dev.deviceType else base.deviceType,
                 transport = if (sameChannel) base.transport else dev.transport,
                 batteryLevel = if (dev.batteryLevel >= 0) dev.batteryLevel else base.batteryLevel,
+                batterySource = if (dev.batteryLevel >= 0 && dev.batterySource != BatterySource.UNKNOWN)
+                    dev.batterySource else base.batterySource,
+                hasStandardBatteryService = base.hasStandardBatteryService || dev.hasStandardBatteryService,
                 isCharging = dev.isCharging,
                 powerSave = dev.powerSave,
                 connectionState = maxState(base.connectionState, dev.connectionState),
@@ -284,6 +352,9 @@ class DeviceRepository(val context: Context) {
                 patch.osVersion else current.osVersion,
             deviceType = if (patch.deviceType != DeviceType.UNKNOWN) patch.deviceType else current.deviceType,
             batteryLevel = if (patch.batteryLevel >= 0) patch.batteryLevel else current.batteryLevel,
+            batterySource = if (patch.batteryLevel >= 0 && patch.batterySource != BatterySource.UNKNOWN)
+                patch.batterySource else current.batterySource,
+            hasStandardBatteryService = current.hasStandardBatteryService || patch.hasStandardBatteryService,
             isCharging = patch.isCharging,
             powerSave = patch.powerSave,
             connectionState = patch.connectionState,
@@ -309,6 +380,7 @@ class DeviceRepository(val context: Context) {
                 model = peer.model,
                 deviceType = peer.deviceType,
                 batteryLevel = peer.batteryLevel,
+                batterySource = BatterySource.RELAY_REPORT,
                 isCharging = peer.isCharging,
                 connectionState = ConnectionState.CONNECTED,
                 lastSeen = System.currentTimeMillis(),
@@ -325,11 +397,20 @@ class DeviceRepository(val context: Context) {
 
     private fun flushPending(id: String) {
         val json = pendingCommands.remove(id) ?: return
-        bleConnector.sendCommand(id, json)
+        // 服务刚就绪时特征值句柄可能仍需一次事件循环才可用，失败则重排一次
+        if (!bleConnector.sendCommand(id, json)) {
+            scope.launch {
+                delay(400)
+                if (!bleConnector.sendCommand(id, json)) {
+                    pendingCommands[id] = json
+                }
+            }
+        }
     }
 
     private fun handleReply(fromId: String, json: JsonObject) {
         val device = merged[fromId] ?: findByIdOrHash(fromId, 0) ?: return
+        val cmd = json.get("cmd")?.asString
         val wifi = json.get("wifi")
         val bt = json.get("bt")
         if (wifi != null || bt != null) {
@@ -342,16 +423,28 @@ class DeviceRepository(val context: Context) {
             )
             publish()
         }
-        json.get("msg")?.asString?.let { alerts.toast(it) }
+        when (cmd) {
+            "ack" -> alerts.toast("${device.displayName} 已执行：${json.get("for")?.asString ?: "指令"}")
+            "error" -> alerts.toast("${device.displayName} 拒绝：${json.get("msg")?.asString ?: "未知原因"}")
+            "pair_ack" -> onPeerTrusted(fromId, json.get("name")?.asString ?: device.displayName)
+            else -> json.get("msg")?.asString?.let { alerts.toast(it) }
+        }
     }
 
     private fun onPeerTrusted(id: String, name: String) {
         val device = findByIdOrHash(id, 0)
         if (device != null) {
-            merged[device.id] = device.copy(trusted = true, paired = true, controllable = true)
-            store.setTrusted(store.profileFor(id, device.nodeHash)?.id ?: id, true)
+            merged[device.id] = device.copy(
+                trusted = true,
+                paired = true,
+                pairingPending = false,
+                controllable = true
+            )
+            store.trust(id, device.nodeHash, name)
+        } else {
+            store.trust(id, 0, name)
         }
-        alerts.toast("$name 已与本机配对")
+        alerts.toast("$name 已确认配对，可下发指令")
         publish()
     }
 

@@ -309,7 +309,8 @@ class LanTransport(
             hop = com.batterylink.app.model.Hop.RELAY,
             parentId = parent.id,
             parentName = parent.displayName,
-            nodeHash = BleProtocol.nodeHash(peer.nodeId)
+            nodeHash = BleProtocol.nodeHash(peer.nodeId),
+            batterySource = com.batterylink.app.model.BatterySource.RELAY_REPORT
         )
     }
 }

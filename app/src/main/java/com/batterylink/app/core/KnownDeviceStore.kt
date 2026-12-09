@@ -41,11 +41,48 @@ class KnownDeviceStore(context: Context) {
         prefs.edit().putString(KEY, gson.toJson(profiles)).apply()
     }
 
-    fun profileFor(id: String, nodeHash: Int = 0): Profile? {
-        profiles[id]?.let { return it }
-        if (nodeHash != 0) profiles.values.firstOrNull { it.nodeHash == nodeHash }?.let { return it }
+    /**
+     * 解析档案键。
+     * 同一台设备在不同通道上会有不同写法：BLE 用 MAC，LAN 用 lan:<nodeId>，
+     * 中继用 relay:<nodeId>。这里统一兜底，避免"配对成功但指令被判定未授权"。
+     */
+    fun findProfile(id: String, nodeHash: Int = 0): Profile? {
+        candidates(id).forEach { key -> profiles[key]?.let { return it } }
+        if (nodeHash != 0) {
+            profiles.values.firstOrNull { it.nodeHash == nodeHash }?.let { return it }
+        }
         return null
     }
+
+    private fun candidates(id: String): List<String> {
+        val bare = id.removePrefix("lan:").removePrefix("relay:")
+        return listOf(id, bare, "lan:$bare", "relay:$bare").distinct()
+    }
+
+    fun profileFor(id: String, nodeHash: Int = 0): Profile? = findProfile(id, nodeHash)
+
+    /** 建立信任（不存在则创建档案），供配对确认流程调用 */
+    fun trust(id: String, nodeHash: Int, name: String = "", model: String = "", type: DeviceType = DeviceType.UNKNOWN) {
+        val profile = findProfile(id, nodeHash) ?: Profile(id = id).also { profiles[id] = it }
+        profile.trusted = true
+        profile.paired = true
+        profile.nodeHash = if (nodeHash != 0) nodeHash else profile.nodeHash
+        if (profile.model.isBlank() && model.isNotBlank()) profile.model = model
+        if (profile.deviceType == 0 && type != DeviceType.UNKNOWN) profile.deviceType = type.code
+        profile.lastSeen = System.currentTimeMillis()
+        save()
+    }
+
+    fun untrust(id: String, nodeHash: Int = 0) {
+        findProfile(id, nodeHash)?.let {
+            it.trusted = false
+            it.paired = false
+            save()
+        }
+    }
+
+    fun isTrusted(id: String, nodeHash: Int = 0): Boolean =
+        findProfile(id, nodeHash)?.trusted == true
 
     fun upsert(
         id: String,

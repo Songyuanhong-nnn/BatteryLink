@@ -143,6 +143,7 @@ fun DeviceDetailSheet(
             IfoRow("型号", fresh.model)
             IfoRow("系统版本", fresh.osVersion)
             IfoRow("设备类型", fresh.deviceType.label)
+            IfoRow("电量来源", fresh.batterySource.label)
             IfoRow("连接方式", fresh.transport.label)
             IfoRow("关系", if (fresh.isSelf) "本机" else if (fresh.isRelay) "经 ${fresh.parentName} 接入" else "直连")
             IfoRow("信号强度", if (fresh.rssi != 0) "${fresh.rssi} dBm" else "-")
@@ -158,7 +159,26 @@ fun DeviceDetailSheet(
                     )
                 ) {
                     Text(
-                        "该设备经 ${fresh.parentName} 二次接入，仅同步基础电量与型号；\n如需控制或查看完整信息，请在上级设备上操作，或让其直接与本机连接。",
+                        "该设备经 ${fresh.parentName} 二次接入，仅同步基础电量与型号；\n如需控制或查看完整信息，请在上级设备上操作，或让其直接与本机连接。" +
+                            if (fresh.batteryLevel < 0)
+                                "\n\n当前电量未知：上级设备未上报该设备电量。手环/手表等私有协议设备通常只在厂商 App 内可见电量，第三方无法读取。"
+                            else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            } else if (fresh.batteryLevel < 0) {
+                Spacer(Modifier.height(8.dp))
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+                    )
+                ) {
+                    Text(
+                        "未获取到电量。常见原因：\n" +
+                            "· 对端为通用 BLE 外设，未暴露标准电池服务 0x180F（手环/耳机常见）\n" +
+                            "· 设备已被厂商 App 独占连接，无法再建立 GATT 通道\n" +
+                            "· 广播中未携带电量字段，且尚未完成一次 GATT 读取",
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(10.dp)
                     )
@@ -240,11 +260,19 @@ fun DeviceDetailSheet(
                 }
 
                 Spacer(Modifier.height(8.dp))
-                Button(
-                    onClick = { repo.setPaired(fresh.id, !fresh.paired) },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(if (fresh.paired) "解除配对" else "配对并授权控制")
+                if (fresh.paired) {
+                    OutlinedButton(
+                        onClick = { repo.unpair(fresh.id) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("解除配对", color = MaterialTheme.colorScheme.error) }
+                } else {
+                    Button(
+                        onClick = { repo.requestPair(fresh.id) },
+                        enabled = !fresh.pairingPending,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (fresh.pairingPending) "等待对端确认…" else "请求配对（需对端同意）")
+                    }
                 }
             } else {
                 Spacer(Modifier.height(12.dp))
