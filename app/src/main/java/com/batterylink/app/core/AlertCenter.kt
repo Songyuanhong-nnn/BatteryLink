@@ -2,6 +2,7 @@ package com.batterylink.app.core
 
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Handler
@@ -59,22 +60,69 @@ class AlertCenter(private val context: Context) {
         notifySystem(title, message, notifyId)
     }
 
+    /**
+     * 带操作按钮的通知：用于"配对请求"这类必须由用户裁决的事件。
+     * 按钮直接落地为广播，不依赖 App 在前台。
+     */
+    fun raiseWithActions(
+        key: String,
+        title: String,
+        message: String,
+        notifyId: Int,
+        actions: List<Triple<String, String, String>>  // label, action, peerId
+    ) {
+        events.tryEmit(Alert(key, title, message))
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val builder = NotificationCompat.Builder(context, BatteryLinkApp.CHANNEL_ALERT)
+            .setSmallIcon(R.drawable.ic_stat_link)
+            .setContentTitle(title)
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setContentIntent(openAppIntent(notifyId))
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setOnlyAlertOnce(false)
+
+        actions.forEachIndexed { index, (label, action, peerId) ->
+            val pi = PendingIntent.getBroadcast(
+                context,
+                notifyId * 10 + index,
+                Intent(context, PairActionReceiver::class.java).apply {
+                    this.action = action
+                    putExtra(EXTRA_PEER_ID, peerId)
+                    putExtra(EXTRA_NOTIFY_ID, notifyId)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(0, label, pi)
+        }
+        runCatching { nm.notify(notifyId, builder.build()) }
+    }
+
+    fun cancel(notifyId: Int) {
+        runCatching {
+            (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                .cancel(notifyId)
+        }
+    }
+
     fun toast(message: String) {
         handler.post { Toast.makeText(context, message, Toast.LENGTH_SHORT).show() }
     }
 
+    private fun openAppIntent(notifyId: Int): PendingIntent = PendingIntent.getActivity(
+        context, notifyId,
+        Intent(context, MainActivity::class.java),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+
     private fun notifySystem(title: String, message: String, notifyId: Int) {
-        val pi = PendingIntent.getActivity(
-            context, notifyId,
-            Intent(context, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
         val n = NotificationCompat.Builder(context, BatteryLinkApp.CHANNEL_ALERT)
             .setSmallIcon(R.drawable.ic_stat_link)
             .setContentTitle(title)
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
-            .setContentIntent(pi)
+            .setContentIntent(openAppIntent(notifyId))
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .build()
@@ -82,5 +130,33 @@ class AlertCenter(private val context: Context) {
             (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
                 .notify(notifyId, n)
         }
+    }
+
+    companion object {
+        const val ACTION_ALLOW = "com.batterylink.app.PAIR_ALLOW"
+        const val ACTION_DENY = "com.batterylink.app.PAIR_DENY"
+        const val EXTRA_PEER_ID = "peer_id"
+        const val EXTRA_NOTIFY_ID = "notify_id"
+    }
+}
+
+/** 通知按钮的回执接收器：允许/拒绝都在这里落地，不要求 App 在前台 */
+class PairActionReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val peerId = intent.getStringExtra(AlertCenter.EXTRA_PEER_ID) ?: return
+        val notifyId = intent.getIntExtra(AlertCenter.EXTRA_NOTIFY_ID, 3611)
+        val repo = BatteryLinkApp.instance.repository
+        when (intent.action) {
+            AlertCenter.ACTION_ALLOW -> {
+                repo.grantControl(peerId)
+                repo.approvePendingPair()
+                Toast.makeText(context, "已允许对方控制本机", Toast.LENGTH_SHORT).show()
+            }
+            AlertCenter.ACTION_DENY -> {
+                repo.rejectPendingPair()
+                Toast.makeText(context, "已拒绝配对请求", Toast.LENGTH_SHORT).show()
+            }
+        }
+        repo.alerts.cancel(notifyId)
     }
 }

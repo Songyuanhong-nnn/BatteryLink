@@ -92,7 +92,7 @@ class RemoteControl(
                 store.trust(fromId, peerHash, json.get("name")?.asString ?: fromId)
                 onPeerTrusted?.invoke(fromId, json.get("name")?.asString ?: fromId)
             }
-            "query", "refresh" -> reply(stateJson().apply { addProperty("cmd", "state") }.toString())
+            "query", "refresh" -> reply(stateJson(fromId).apply { addProperty("cmd", "state") }.toString())
             "stop_app" -> if (trusted) {
                 reply(ack("stop_app"))
                 onNotice?.invoke("已收到远程关闭指令")
@@ -134,7 +134,7 @@ class RemoteControl(
         }
     }
 
-    fun stateJson(): JsonObject {
+    fun stateJson(peerId: String? = null): JsonObject {
         val wifi = runCatching {
             (context.getSystemService(Context.WIFI_SERVICE) as WifiManager).isWifiEnabled
         }.getOrDefault(false)
@@ -152,8 +152,23 @@ class RemoteControl(
             addProperty("bt", bt)
             addProperty("bat", DeviceMonitor.readBatteryLevel(context))
             addProperty("chg", DeviceMonitor.isCharging(context))
+            // 关键：告诉发起方"本机是否已允许你控制"，取代单向的 pair_request/ack 握手
+            if (peerId != null) {
+                addProperty("trust", if (store.isTrusted(peerId, 0)) "yes" else "no")
+            }
             addProperty("ts", System.currentTimeMillis())
         }
+    }
+
+    /** 被控端本地授权：在本机屏幕上直接允许某台设备控制本机，不依赖网络握手 */
+    fun grant(peerId: String, peerHash: Int, peerName: String) {
+        store.trust(peerId, peerHash, peerName)
+        onNotice?.invoke("已允许 $peerName 控制本机")
+    }
+
+    fun revoke(peerId: String, peerHash: Int) {
+        store.untrust(peerId, peerHash)
+        onNotice?.invoke("已撤销对该设备的授权")
     }
 
     fun remoteState(): RemoteState = RemoteState(

@@ -15,6 +15,7 @@ import com.batterylink.app.model.PeerSummary
 import com.batterylink.app.model.Transport
 import com.batterylink.app.net.LanTransport
 import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -98,11 +99,16 @@ class DeviceRepository(val context: Context) {
         remoteControl.onPairRequest = { id, name, hash, reply ->
             pendingPairRequest = PendingPair(id, name, hash, reply)
             _pairRequest.value = pendingPairRequest
-            alerts.raise(
+            // 前台弹窗 + 通知栏按钮双通道：对方不必在前台，也能从通知栏直接允许
+            alerts.raiseWithActions(
                 key = "pair:$id",
                 title = "配对请求",
-                message = "$name 请求与你的设备配对并获取控制权限，请确认。",
-                notifyId = 3600
+                message = "$name 请求控制本机。允许后对方可刷新状态、开面板、手电筒、震动、调音量或关闭本应用。",
+                notifyId = 3611,
+                actions = listOf(
+                    Triple("允许", AlertCenter.ACTION_ALLOW, id),
+                    Triple("拒绝", AlertCenter.ACTION_DENY, id)
+                )
             )
         }
     }
@@ -125,6 +131,29 @@ class DeviceRepository(val context: Context) {
         pendingPairRequest = null
         _pairRequest.value = null
         alerts.toast("已同意 ${p.name} 的配对请求")
+    }
+
+    /**
+     * 被控端本地授权：在"本机"视角直接允许某台设备控制本机。
+     * 这是配对的主路径 —— 不要求对端当时在前台、不要求握手回执送达。
+     */
+    fun grantControl(peerId: String) {
+        val peer = merged[peerId] ?: return
+        remoteControl.grant(peer.canonicalId ?: peer.id.removePrefix("lan:"), peer.nodeHash, peer.displayName)
+        alerts.toast("已允许 ${peer.displayName} 控制本机")
+        publish()
+    }
+
+    fun revokeControl(peerId: String) {
+        val peer = merged[peerId] ?: return
+        remoteControl.revoke(peer.canonicalId ?: peer.id.removePrefix("lan:"), peer.nodeHash)
+        publish()
+    }
+
+    /** 本机是否已允许该设备控制本机 */
+    fun hasGranted(peerId: String): Boolean {
+        val peer = merged[peerId] ?: return false
+        return store.isTrusted(peer.canonicalId ?: peer.id.removePrefix("lan:"), peer.nodeHash)
     }
 
     fun rejectPendingPair() {
@@ -196,9 +225,8 @@ class DeviceRepository(val context: Context) {
     // ---------------- 用户操作 ----------------
 
     /**
-     * 发起配对：只发送请求，**不预先置为已信任**。
-     * 必须等对端用户点"同意"回 pair_ack 后才建立信任，
-     * 否则会出现"本机显示已配对、对端仍拒绝指令"的错位。
+     * 发起配对：只发送请求并开始轮询"对端是否已授权本机"。
+     * 不再等待对端回 pair_ack —— 对端可能在前台、锁屏或根本没弹窗。
      */
     fun requestPair(id: String) {
         val device = merged[id] ?: return
@@ -214,13 +242,42 @@ class DeviceRepository(val context: Context) {
             addProperty("name", identity.alias ?: DeviceMonitor.displayName(context))
             addProperty("model", DeviceMonitor.modelName())
         }.toString()
-        val ok = sendCommand(id, payload)
-        if (device.transport == Transport.BLE) connectDevice(id)
-        alerts.toast(
-            if (ok) "已向 ${device.displayName} 发送配对请求，请在对端点「同意」"
-            else "请求已排队，待连接建立后自动发送"
+        sendCommand(id, payload)
+        if (device.transport == Transport.BLE) bleConnector.connect(device)
+        alerts.raise(
+            key = "pairing:${device.id}",
+            title = "已请求配对",
+            message = "请在「${device.displayName}」上打开 BatteryLink → 该设备详情 → 允许本机控制。" +
+                "对方点「允许」后这里会自动变为已授权。",
+            notifyId = 3610
         )
+        startPairPolling(device)
         publish()
+    }
+
+    /**
+     * 轮询确认：每 3 s 查一次对端状态，最多 60 s。
+     * 只要对端返回 trust=yes，即认定配对成功 —— 不依赖对端主动回调。
+     */
+    private fun startPairPolling(device: DeviceInfo) {
+        scope.launch {
+            repeat(20) { round ->
+                delay(3_000)
+                val current = merged[device.id] ?: return@launch
+                if (current.trusted) return@launch
+                sendCommand(
+                    device.id,
+                    """{"cmd":"query","id":"${identity.nodeId}","h":${identity.hash}}"""
+                )
+                if (round == 19) {
+                    merged[device.id]?.let {
+                        merged[device.id] = it.copy(pairingPending = false)
+                        publish()
+                        alerts.toast("未收到对端确认，请检查对方是否已打开 BatteryLink")
+                    }
+                }
+            }
+        }
     }
 
     fun unpair(id: String) {
@@ -233,6 +290,23 @@ class DeviceRepository(val context: Context) {
     }
 
     fun isPaired(id: String): Boolean = merged[id]?.trusted ?: false
+
+    /** 找到同一台设备的局域网通道（按稳定设备号匹配） */
+    private fun lanSibling(device: DeviceInfo): DeviceInfo? {
+        val canonical = device.canonicalId ?: return null
+        if (device.transport == Transport.LAN) return device
+        return merged.values.firstOrNull {
+            it.transport == Transport.LAN && it.canonicalId == canonical && it.hop != Hop.RELAY
+        }
+    }
+
+    /** 指令里补齐发送方身份，接收端据此判断是否已授权本机 */
+    private fun withSelfId(json: String): String = runCatching {
+        val obj = JsonParser.parseString(json).asJsonObject
+        if (!obj.has("id")) obj.addProperty("id", identity.nodeId)
+        if (!obj.has("h")) obj.addProperty("h", identity.hash)
+        obj.toString()
+    }.getOrDefault(json)
 
     fun rename(id: String, alias: String?) {
         merged[id]?.let {
@@ -257,16 +331,27 @@ class DeviceRepository(val context: Context) {
         lanTransport.announceNow()
     }
 
-    /** 发送远程指令：BLE 走 GATT，LAN 走定向 UDP */
+    /** 发送远程指令：局域网优先（无连接、不受 GATT 队列影响），蓝牙回退 */
     fun sendCommand(deviceId: String, json: String): Boolean {
         val device = merged[deviceId] ?: return false
         if (device.hop == Hop.RELAY) {
             alerts.toast("间接设备不支持直接控制，请操作其上级设备")
             return false
         }
+
+        // 同一台设备若同时有局域网通道，优先走 LAN：UDP 无连接，不受 MTU/GATT 队列影响
+        val lanTwin = lanSibling(device)
+        if (lanTwin != null && lanTwin.isOnline) {
+            lanTransport.sendCommand(
+                lanTwin.id.removePrefix("lan:"),
+                withSelfId(json)
+            )
+            return true
+        }
+
         return when (device.transport) {
             Transport.BLE -> {
-                val ok = bleConnector.sendCommand(device.id, json)
+                val ok = bleConnector.sendCommand(device.id, withSelfId(json))
                 if (!ok) {
                     // 未连接或 MTU 不足：排队并在 onReady 时补发，同时确保建立连接
                     pendingCommands[device.id] = json
@@ -405,10 +490,13 @@ class DeviceRepository(val context: Context) {
                 ?: current.hasStandardBatteryService,
             controllable = patch.controllable ?: current.controllable,
             nodeHash = patch.nodeHash?.takeIf { it != 0 } ?: current.nodeHash,
+            canonicalId = patch.canonicalId ?: current.canonicalId,
             trusted = if (patch.nodeHash != null && patch.nodeHash != 0)
                 current.trusted || store.isTrusted(patch.id, patch.nodeHash) else current.trusted,
             lastSeen = System.currentTimeMillis()
         )
+        // 拿到稳定设备号后，用它把同一台设备的间接卡片合并掉
+        merged[patch.id]?.let { adoptCanonical(it) }
         publish()
     }
 
@@ -472,15 +560,46 @@ class DeviceRepository(val context: Context) {
 
     /** 清理失效中继：父设备消失/离线过久，或与自身/直连设备重复 */
     private fun pruneRelays(now: Long) {
+        val directKeys = merged.values
+            .filter { it.hop != Hop.RELAY }
+            .flatMap { listOfNotNull(it.canonicalId, it.id) }
+            .toSet()
+        val directHashes = merged.values
+            .filter { it.hop != Hop.RELAY && it.nodeHash != 0 }
+            .map { it.nodeHash }
+            .toSet()
+
         val dead = merged.values.filter { d ->
             d.hop == Hop.RELAY && (
                 d.nodeHash == identity.hash ||
                     d.parentId == null ||
                     merged[d.parentId] == null ||
-                    now - d.lastSeen > RELAY_STALE_MS
+                    now - d.lastSeen > RELAY_STALE_MS ||
+                    // 身份去重：同 canonicalId 或同 hash 已存在直连设备
+                    (d.canonicalId != null && directKeys.contains(d.canonicalId)) ||
+                    (d.nodeHash != 0 && directHashes.contains(d.nodeHash))
                 )
         }.map { it.id }
         dead.forEach { merged.remove(it) }
+    }
+
+    /** 设备身份键：优先稳定设备号，其次 nodeHash，最后通道 id */
+    private fun identityKey(dev: DeviceInfo): String = DeviceFold.identityKey(dev)
+
+    /** a 是否应当取代 b 成为该身份的代表卡片 */
+    private fun preferOver(a: DeviceInfo, b: DeviceInfo): Boolean = DeviceFold.preferOver(a, b)
+
+    /** 直连设备一旦暴露稳定设备号，删除指向同一身份的间接卡片 */
+    private fun adoptCanonical(device: DeviceInfo) {
+        val canonical = device.canonicalId ?: return
+        val hash = device.nodeHash
+        merged.keys
+            .filter { it != device.id && it.startsWith("relay:") }
+            .filter { key ->
+                val d = merged[key] ?: return@filter false
+                d.canonicalId == canonical || (hash != 0 && d.nodeHash == hash)
+            }
+            .forEach { merged.remove(it) }
     }
 
     private fun findByIdOrHash(id: String, hash: Int): DeviceInfo? =
@@ -504,6 +623,16 @@ class DeviceRepository(val context: Context) {
         val cmd = json.get("cmd")?.asString
         val wifi = json.get("wifi")
         val bt = json.get("bt")
+        // 对端在状态回执里声明了"是否已授权本机"——这是配对的权威依据
+        val trust = json.get("trust")?.asString
+        if (trust == "yes" && !device.trusted) {
+            merged[device.id] = device.copy(
+                trusted = true, paired = true, pairingPending = false, controllable = true
+            )
+            store.trust(device.id, device.nodeHash, device.displayName)
+            alerts.toast("${device.displayName} 已允许本机控制")
+            publish()
+        }
         if (wifi != null || bt != null) {
             merged[device.id] = device.copy(
                 wifiOn = wifi?.asBoolean ?: device.wifiOn,
@@ -515,8 +644,18 @@ class DeviceRepository(val context: Context) {
             publish()
         }
         when (cmd) {
-            "ack" -> alerts.toast("${device.displayName} 已执行：${json.get("for")?.asString ?: "指令"}")
-            "error" -> alerts.toast("${device.displayName} 拒绝：${json.get("msg")?.asString ?: "未知原因"}")
+            "ack" -> {
+                val label = json.get("for")?.asString ?: "指令"
+                merged[device.id] = device.copy(controlNote = "已执行：$label")
+                alerts.toast("${device.displayName} 已执行：$label")
+                publish()
+            }
+            "error" -> {
+                val msg = json.get("msg")?.asString ?: "未知原因"
+                merged[device.id] = device.copy(controlNote = "被拒绝：$msg")
+                alerts.toast("${device.displayName} 拒绝：$msg")
+                publish()
+            }
             "pair_ack" -> onPeerTrusted(fromId, json.get("name")?.asString ?: device.displayName)
             else -> json.get("msg")?.asString?.let { alerts.toast(it) }
         }
@@ -617,10 +756,14 @@ class DeviceRepository(val context: Context) {
     private fun publish() {
         // 清理是"尽力而为"：多线程回调下若与其它写操作相撞，跳过本轮即可，下次 publish 会重试
         runCatching { pruneRelays(System.currentTimeMillis()) }
+
+        // 渲染层强制去重：无论合并逻辑是否漏判，同一身份在列表中只允许出现一次
+        val folded = DeviceFold.fold(merged.values)
+
         val list = buildList {
             add(self)
             addAll(
-                merged.values.sortedWith(
+                folded.sortedWith(
                     compareByDescending<DeviceInfo> { it.isOnline }
                         .thenBy { if (it.hop == Hop.DIRECT) 0 else 1 }
                         .thenByDescending { it.paired }

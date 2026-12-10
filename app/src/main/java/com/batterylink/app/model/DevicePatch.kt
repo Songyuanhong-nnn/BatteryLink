@@ -24,5 +24,6 @@ data class DevicePatch(
     val rssi: Int? = null,
     val hasStandardBatteryService: Boolean? = null,
     val controllable: Boolean? = null,
-    val nodeHash: Int? = null
+    val nodeHash: Int? = null,
+    val canonicalId: String? = null
 )

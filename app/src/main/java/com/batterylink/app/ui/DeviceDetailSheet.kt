@@ -147,6 +147,7 @@ fun DeviceDetailSheet(
             IfoRow("连接方式", fresh.transport.label)
             IfoRow("关系", if (fresh.isSelf) "本机" else if (fresh.isRelay) "经 ${fresh.parentName} 接入" else "直连")
             IfoRow("信号强度", if (fresh.rssi != 0) "${fresh.rssi} dBm" else "-")
+            fresh.controlNote?.let { IfoRow("最近指令", it) }
             IfoRow("WiFi / 蓝牙", "${if (fresh.wifiOn) "开" else "关"} / ${if (fresh.btOn) "开" else "关"}")
             IfoRow("设备号", fresh.id.removePrefix("lan:").removePrefix("relay:"))
             IfoRow("最近上报", relativeTime(fresh.lastSeen))
@@ -272,8 +273,24 @@ fun DeviceDetailSheet(
                         enabled = !fresh.pairingPending,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(if (fresh.pairingPending) "等待对端确认…" else "请求配对（需对端同意）")
+                        Text(if (fresh.pairingPending) "等待对端授权…（可在对端直接点允许）" else "请求配对")
                     }
+                }
+
+                // 被控端入口：在本机屏幕上直接授权对方控制本机，不依赖网络握手
+                Spacer(Modifier.height(6.dp))
+                val granted = repo.hasGranted(fresh.id)
+                TextButton(
+                    onClick = {
+                        if (granted) repo.revokeControl(fresh.id) else repo.grantControl(fresh.id)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        if (granted) "撤销「允许 ${fresh.displayName} 控制本机」"
+                        else "允许 ${fresh.displayName} 控制本机（本机授权）",
+                        style = MaterialTheme.typography.bodySmall
+                    )
                 }
             } else {
                 Spacer(Modifier.height(12.dp))

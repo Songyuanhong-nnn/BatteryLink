@@ -282,7 +282,8 @@ class BleConnector(private val context: Context) {
                         model = obj.get("model")?.asString,
                         osVersion = obj.get("os")?.asString,
                         deviceType = obj.get("type")?.asInt?.let { DeviceType.fromCode(it) },
-                        nodeHash = obj.get("h")?.asInt
+                        nodeHash = obj.get("h")?.asInt,
+                        canonicalId = obj.get("id")?.asString
                     )
                 )
                 obj.getAsJsonArray("peers")?.let { arr ->

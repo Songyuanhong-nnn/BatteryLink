@@ -82,6 +82,10 @@ data class DeviceInfo(
     val batterySource: BatterySource = BatterySource.UNKNOWN,
     /** 对端是否暴露标准 Battery Service（0x180F），可尝试直读 */
     val hasStandardBatteryService: Boolean = false,
+    /** 稳定设备号（BL-xxxxxxxxxx）；中继/直连统一用它做身份去重 */
+    val canonicalId: String? = null,
+    /** 最近一次控制指令的执行结果，供 UI 直接回显，避免"点了没反应" */
+    val controlNote: String? = null,
     /** 已发出配对请求、等待对端确认 */
     val pairingPending: Boolean = false
 ) {

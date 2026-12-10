@@ -292,7 +292,8 @@ class LanTransport(
             powerSave = node.powerSave,
             connectionState = ConnectionState.CONNECTED,
             lastSeen = node.timestamp,
-            nodeHash = node.nodeHash
+            nodeHash = node.nodeHash,
+            canonicalId = node.nodeId
         )
 
         fun relayToDeviceInfo(peer: PeerSummary, parent: DeviceInfo): DeviceInfo = DeviceInfo(
@@ -310,6 +311,7 @@ class LanTransport(
             parentId = parent.id,
             parentName = parent.displayName,
             nodeHash = BleProtocol.nodeHash(peer.nodeId),
+            canonicalId = peer.nodeId,
             batterySource = com.batterylink.app.model.BatterySource.RELAY_REPORT
         )
     }

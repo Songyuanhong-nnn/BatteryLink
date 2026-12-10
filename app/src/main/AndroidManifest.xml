@@ -88,5 +88,14 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+        <receiver
+            android:name=".core.PairActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.batterylink.app.PAIR_ALLOW" />
+                <action android:name="com.batterylink.app.PAIR_DENY" />
+            </intent-filter>
+        </receiver>
+
     </application>
 </manifest>
