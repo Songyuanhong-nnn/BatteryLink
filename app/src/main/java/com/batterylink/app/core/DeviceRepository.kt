@@ -635,50 +635,61 @@ class DeviceRepository(val context: Context) {
     }
 
     private fun handleReply(fromId: String, json: JsonObject) {
-        val device = merged[fromId] ?: findByIdOrHash(fromId, 0) ?: return
+        // 回执里的 fromId 可能是裸设备号，而表键带 lan:/relay: 前缀 —— 必须统一解析，
+        // 否则配对确认（trust=yes）会被静默丢弃，发起端永远停在"等待授权"。
+        var device = resolvePeer(fromId) ?: return
         val cmd = json.get("cmd")?.asString
-        val wifi = json.get("wifi")
-        val bt = json.get("bt")
-        // 对端在状态回执里声明了"是否已授权本机"——这是配对的权威依据
+
+        // 所有字段在同一个副本上累积，避免后一个分支用旧对象覆盖前一个分支的结果
+        // （此前 trust=yes 刚置位，就被下面的 wifi/bt 分支按旧值冲掉）
+        var trustedNow = device.trusted
         val trust = json.get("trust")?.asString
         if (trust == "yes" && !device.trusted) {
-            merged[device.id] = device.copy(
-                trusted = true, paired = true, pairingPending = false, controllable = true
-            )
+            trustedNow = true
             store.trust(device.id, device.nodeHash, device.displayName)
             alerts.toast("${device.displayName} 已允许本机控制")
-            publish()
+        } else if (trust == "no" && device.pairingPending) {
+            alerts.toast("${device.displayName} 尚未授权本机")
         }
-        if (wifi != null || bt != null) {
-            merged[device.id] = device.copy(
-                wifiOn = wifi?.asBoolean ?: device.wifiOn,
-                btOn = bt?.asBoolean ?: device.btOn,
-                batteryLevel = json.get("bat")?.asInt?.takeIf { it >= 0 } ?: device.batteryLevel,
-                controllable = true,
-                lastSeen = System.currentTimeMillis()
-            )
-            publish()
-        }
+
+        val wifi = json.get("wifi")
+        val bt = json.get("bt")
+        device = device.copy(
+            trusted = trustedNow,
+            paired = if (trustedNow) true else device.paired,
+            pairingPending = if (trustedNow) false else device.pairingPending,
+            controllable = trustedNow || device.controllable,
+            wifiOn = wifi?.asBoolean ?: device.wifiOn,
+            btOn = bt?.asBoolean ?: device.btOn,
+            batteryLevel = json.get("bat")?.asInt?.takeIf { it >= 0 } ?: device.batteryLevel,
+            lastSeen = System.currentTimeMillis()
+        )
+
         when (cmd) {
             "ack" -> {
                 val label = json.get("for")?.asString ?: "指令"
-                merged[device.id] = device.copy(controlNote = "已执行：$label")
+                device = device.copy(controlNote = "已执行：$label")
                 alerts.toast("${device.displayName} 已执行：$label")
-                publish()
             }
             "error" -> {
                 val msg = json.get("msg")?.asString ?: "未知原因"
-                merged[device.id] = device.copy(controlNote = "被拒绝：$msg")
+                device = device.copy(controlNote = "被拒绝：$msg")
                 alerts.toast("${device.displayName} 拒绝：$msg")
-                publish()
             }
-            "pair_ack" -> onPeerTrusted(fromId, json.get("name")?.asString ?: device.displayName)
+            "pair_ack" -> {
+                device = device.copy(trusted = true, paired = true, pairingPending = false)
+                store.trust(device.id, device.nodeHash, device.displayName)
+                alerts.toast("${device.displayName} 已确认配对")
+            }
             else -> json.get("msg")?.asString?.let { alerts.toast(it) }
         }
+
+        merged[device.id] = device
+        publish()
     }
 
     private fun onPeerTrusted(id: String, name: String) {
-        val device = findByIdOrHash(id, 0)
+        val device = resolvePeer(id)
         if (device != null) {
             merged[device.id] = device.copy(
                 trusted = true,
@@ -696,9 +707,12 @@ class DeviceRepository(val context: Context) {
 
     private fun requestSelfStop() {
         alerts.toast("正在关闭 BatteryLink")
+        // 标记"用户主动关闭"：服务不再自恢复，否则 START_STICKY 会把进程拉回来
+        context.getSharedPreferences("batterylink", Context.MODE_PRIVATE)
+            .edit().putBoolean("stopped_by_user", true).apply()
         com.batterylink.app.service.MonitorService.stopNow(context)
         scope.launch {
-            delay(300)
+            delay(400)
             android.os.Process.killProcess(android.os.Process.myPid())
         }
     }

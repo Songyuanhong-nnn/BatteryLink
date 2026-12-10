@@ -39,14 +39,23 @@ class MonitorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 用户（或被控端）主动关闭后，系统重启服务时不得自恢复
+        val stoppedByUser = getSharedPreferences("batterylink", MODE_PRIVATE)
+            .getBoolean("stopped_by_user", false)
+        if (stoppedByUser && intent?.action != ACTION_START) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         startAsForeground()
         when (intent?.action) {
             ACTION_REFRESH -> (application as BatteryLinkApp).repository.refreshAll()
             ACTION_STOP -> {
                 (application as BatteryLinkApp).repository.stop()
                 stopSelf()
+                return START_NOT_STICKY
             }
         }
+        // 正常运行时仍为 STICKY，但主动关闭已写 stopped_by_user，不会被拉回
         return START_STICKY
     }
 
@@ -109,9 +118,13 @@ class MonitorService : Service() {
         const val NOTIF_ID = 1001
         const val ACTION_REFRESH = "com.batterylink.app.REFRESH"
         const val ACTION_STOP = "com.batterylink.app.STOP"
+        const val ACTION_START = "com.batterylink.app.START"
 
         fun start(context: Context) {
-            val intent = Intent(context, MonitorService::class.java)
+            // 手动/定时启动时清掉"主动关闭"标记，否则会被上面的守卫立刻 stopSelf
+            context.getSharedPreferences("batterylink", MODE_PRIVATE)
+                .edit().putBoolean("stopped_by_user", false).apply()
+            val intent = Intent(context, MonitorService::class.java).setAction(ACTION_START)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {
@@ -121,6 +134,8 @@ class MonitorService : Service() {
 
         /** 停服务并撤销通知（远程关闭 / 定时关闭 / 设置页关闭） */
         fun stopNow(context: Context) {
+            context.getSharedPreferences("batterylink", MODE_PRIVATE)
+                .edit().putBoolean("stopped_by_user", true).apply()
             (context.applicationContext as? BatteryLinkApp)?.repository?.stop()
             runCatching {
                 context.stopService(Intent(context, MonitorService::class.java))
