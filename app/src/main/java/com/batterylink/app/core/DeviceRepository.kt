@@ -615,7 +615,8 @@ class DeviceRepository(val context: Context) {
 
     @Synchronized
     private fun publish() {
-        pruneRelays(System.currentTimeMillis())
+        // 清理是"尽力而为"：多线程回调下若与其它写操作相撞，跳过本轮即可，下次 publish 会重试
+        runCatching { pruneRelays(System.currentTimeMillis()) }
         val list = buildList {
             add(self)
             addAll(
