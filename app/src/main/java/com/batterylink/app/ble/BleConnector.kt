@@ -299,6 +299,8 @@ class BleConnector(private val context: Context) {
                         )
                     }
                     if (list.isNotEmpty()) onPeers?.invoke(address, list)
+                    // 即使 peers 为空也回调：上层据此标记"已读取 META"并清理过期中继
+                    else onPeers?.invoke(address, emptyList())
                 }
             }
 

@@ -159,7 +159,8 @@ fun DeviceDetailSheet(
                     )
                 ) {
                     Text(
-                        "该设备经 ${fresh.parentName} 二次接入，仅同步基础电量与型号；\n如需控制或查看完整信息，请在上级设备上操作，或让其直接与本机连接。" +
+                        "该设备经 ${fresh.parentName}（${fresh.transport.label}链路）二次接入，仅同步基础电量与型号；\n" +
+                            "如需控制或查看完整信息，请在上级设备上操作，或让其直接与本机连接。" +
                             if (fresh.batteryLevel < 0)
                                 "\n\n当前电量未知：上级设备未上报该设备电量。手环/手表等私有协议设备通常只在厂商 App 内可见电量，第三方无法读取。"
                             else "",

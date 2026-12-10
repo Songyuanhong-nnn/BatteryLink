@@ -51,6 +51,8 @@ class DeviceRepository(val context: Context) {
     private val merged = LinkedHashMap<String, DeviceInfo>()
     private val pendingCommands = LinkedHashMap<String, String>()
     private val lastGattAttempt = HashMap<String, Long>()
+    /** 各设备最近一次读到 META（含 peers）的时间 */
+    private val peerMetaAt = HashMap<String, Long>()
 
     val bleScanner = BleScanner(context)
     val bleConnector = BleConnector(context)
@@ -73,7 +75,10 @@ class DeviceRepository(val context: Context) {
         bleConnector.onDeviceUpdated = { patch -> mergePatch(patch) }
         // 关键修复：指令必须等 GATT 服务发现完成后再发，否则特征值句柄未就绪、写入静默失败
         bleConnector.onReady = { id -> flushPending(id) }
-        bleConnector.onPeers = { hostId, peers -> applyPeers(hostId, peers) }
+        bleConnector.onPeers = { hostId, peers ->
+            peerMetaAt[hostId] = System.currentTimeMillis()
+            applyPeers(hostId, peers)
+        }
         bleConnector.onReply = { fromId, json -> handleReply(fromId, json) }
 
         lanTransport.onNodeFound = { node ->
@@ -332,6 +337,13 @@ class DeviceRepository(val context: Context) {
                 lastSeen = dev.lastSeen.takeIf { it > 0 } ?: now
             )
         }
+        // 同一台设备已经直连：移除它的间接卡片，避免"直连 + 经 X 接入"两张重复
+        val directHash = merged[dev.id]?.nodeHash ?: dev.nodeHash
+        if (dev.hop == Hop.DIRECT && directHash != 0) {
+            merged.keys
+                .filter { it.startsWith("relay:") && merged[it]?.nodeHash == directHash }
+                .forEach { merged.remove(it) }
+        }
         publish()
         maybeConnectGatt(merged[dev.id] ?: merged[existingKey] ?: dev)
     }
@@ -343,9 +355,13 @@ class DeviceRepository(val context: Context) {
      */
     private fun maybeConnectGatt(device: DeviceInfo) {
         if (device.transport != Transport.BLE || device.hop != Hop.DIRECT) return
-        val worthConnecting = device.trusted || device.batteryLevel < 0
-        if (!worthConnecting) return
         val now = System.currentTimeMillis()
+        val metaAge = now - (peerMetaAt[device.id] ?: 0L)
+        // 从未读过 META 的直连设备也要连一次：间接设备（peers）只能通过连接态读取拿到
+        val needMeta = peerMetaAt[device.id] == null
+        val staleMeta = device.trusted && metaAge > PEER_META_TTL_MS
+        val unknownBattery = device.batteryLevel < 0
+        if (!(needMeta || staleMeta || unknownBattery)) return
         if (now - (lastGattAttempt[device.id] ?: 0L) < GATT_RETRY_MS) return
         lastGattAttempt[device.id] = now
         bleConnector.connect(device)
@@ -400,12 +416,36 @@ class DeviceRepository(val context: Context) {
     @Synchronized
     private fun applyPeers(hostId: String, peers: List<PeerSummary>) {
         val host = merged[hostId] ?: findByIdOrHash(hostId, 0) ?: return
+        val now = System.currentTimeMillis()
+        peerMetaAt[host.id] = now
+        val seen = mutableSetOf<String>()
+        val directHashes = merged.values
+            .filter { it.hop != Hop.RELAY && it.nodeHash != 0 }
+            .map { it.nodeHash }
+            .toSet()
+        val ctx = RelayPolicy.Context(
+            selfId = identity.nodeId,
+            selfHash = identity.hash,
+            hostId = host.id,
+            hostHash = host.nodeHash,
+            hostIsRelay = host.hop == Hop.RELAY,
+            hostParentId = host.parentId,
+            directHashes = directHashes
+        )
+
         peers.forEach { peer ->
-            if (peer.nodeId == identity.nodeId) return@forEach
+            val peerHash = BleProtocol.nodeHash(
+                peer.nodeId.removePrefix("lan:").removePrefix("relay:")
+            )
+            // 自引用 / 指向转发者 / 已是直连 / 回环 —— 统一交给 RelayPolicy 裁决
+            if (RelayPolicy.rejectReason(peer.nodeId, peerHash, ctx) != null) return@forEach
+
             val relayId = "relay:" + peer.nodeId
-            val info = LanTransport.relayToDeviceInfo(peer, host)
+            if (!seen.add(relayId)) return@forEach
+
             val existing = merged[relayId]
-            merged[relayId] = if (existing == null) info else existing.copy(
+            val base = existing ?: LanTransport.relayToDeviceInfo(peer, host)
+            merged[relayId] = base.copy(
                 name = peer.name,
                 model = peer.model,
                 deviceType = peer.deviceType,
@@ -413,13 +453,34 @@ class DeviceRepository(val context: Context) {
                 batterySource = BatterySource.RELAY_REPORT,
                 isCharging = peer.isCharging,
                 connectionState = ConnectionState.CONNECTED,
-                lastSeen = System.currentTimeMillis(),
+                lastSeen = now,
                 parentId = host.id,
                 parentName = host.displayName,
+                // 记录接入路径（蓝牙 / 局域网），供 UI 展示
+                transport = host.transport,
                 osVersion = "经 ${host.displayName} 接入"
             )
         }
+
+        // ⑤ 同一 host 名下、本轮未出现的旧中继卡片：立即移除（对端已不再声明该设备）
+        merged.keys
+            .filter { k -> k.startsWith("relay:") && merged[k]?.parentId == host.id && k !in seen }
+            .forEach { merged.remove(it) }
+
         publish()
+    }
+
+    /** 清理失效中继：父设备消失/离线过久，或与自身/直连设备重复 */
+    private fun pruneRelays(now: Long) {
+        val dead = merged.values.filter { d ->
+            d.hop == Hop.RELAY && (
+                d.nodeHash == identity.hash ||
+                    d.parentId == null ||
+                    merged[d.parentId] == null ||
+                    now - d.lastSeen > RELAY_STALE_MS
+                )
+        }.map { it.id }
+        dead.forEach { merged.remove(it) }
     }
 
     private fun findByIdOrHash(id: String, hash: Int): DeviceInfo? =
@@ -554,6 +615,7 @@ class DeviceRepository(val context: Context) {
 
     @Synchronized
     private fun publish() {
+        pruneRelays(System.currentTimeMillis())
         val list = buildList {
             add(self)
             addAll(
@@ -608,5 +670,9 @@ class DeviceRepository(val context: Context) {
     private companion object {
         /** 同一设备 GATT 主动读取的最小间隔 */
         const val GATT_RETRY_MS = 90_000L
+        /** 中继卡片多久没被重新声明即视为失效 */
+        const val RELAY_STALE_MS = 120_000L
+        /** 已授权设备的 META/电量刷新周期 */
+        const val PEER_META_TTL_MS = 300_000L
     }
 }
