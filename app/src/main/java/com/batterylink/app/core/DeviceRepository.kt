@@ -136,24 +136,40 @@ class DeviceRepository(val context: Context) {
     /**
      * 被控端本地授权：在"本机"视角直接允许某台设备控制本机。
      * 这是配对的主路径 —— 不要求对端当时在前台、不要求握手回执送达。
+     * 入参可能是裸 nodeId（来自通知栏按钮）或带通道前缀的 id，统一解析。
      */
     fun grantControl(peerId: String) {
-        val peer = merged[peerId] ?: return
+        val peer = resolvePeer(peerId) ?: run {
+            // 设备卡片可能还没建立（例如通知先于列表刷新到达）：直接按设备号授信
+            remoteControl.grant(peerId.removePrefix("lan:").removePrefix("relay:"), 0, peerId)
+            return
+        }
         remoteControl.grant(peer.canonicalId ?: peer.id.removePrefix("lan:"), peer.nodeHash, peer.displayName)
         alerts.toast("已允许 ${peer.displayName} 控制本机")
         publish()
     }
 
     fun revokeControl(peerId: String) {
-        val peer = merged[peerId] ?: return
+        val peer = resolvePeer(peerId) ?: return
         remoteControl.revoke(peer.canonicalId ?: peer.id.removePrefix("lan:"), peer.nodeHash)
         publish()
     }
 
     /** 本机是否已允许该设备控制本机 */
     fun hasGranted(peerId: String): Boolean {
-        val peer = merged[peerId] ?: return false
+        val peer = resolvePeer(peerId) ?: return false
         return store.isTrusted(peer.canonicalId ?: peer.id.removePrefix("lan:"), peer.nodeHash)
+    }
+
+    /** 裸 nodeId / lan:xxx / relay:xxx / MAC 统一解析为设备卡片 */
+    private fun resolvePeer(ref: String): DeviceInfo? {
+        val bare = ref.removePrefix("lan:").removePrefix("relay:")
+        return merged[ref]
+            ?: merged["lan:$bare"]
+            ?: merged["relay:$bare"]
+            ?: merged.values.firstOrNull {
+                it.canonicalId == bare || it.id.removePrefix("lan:").removePrefix("relay:") == bare
+            }
     }
 
     fun rejectPendingPair() {
